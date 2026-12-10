@@ -26,56 +26,97 @@ const AI_CLIENTS = GEMINI_KEYS.map((apiKey, idx) => ({
   client: new GoogleGenAI({ apiKey })
 }));
 
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-4-neon').trim();
-const GEMINI_FALLBACK_MODELS = (
-  process.env.GEMINI_FALLBACK_MODELS || 'gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash'
-)
+const ENV_MODEL = (process.env.GEMINI_MODEL || '').trim();
+const ENV_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || '')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
-const MODEL_PRIORITY = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])];
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 25000);
+// Selalu prioritaskan gemini-4-neon di urutan #1 untuk kecerdasan frontier
+const MODEL_PRIORITY = [
+  ...new Set([
+    'gemini-4-neon',
+    ...(ENV_MODEL ? [ENV_MODEL] : []),
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    ...ENV_FALLBACKS
+  ])
+];
+const GEMINI_MODEL = MODEL_PRIORITY[0];
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 45000);
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
 const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const DATA_FILE = path.resolve('./agent_data.json');
+const MEMORY_FILE = path.resolve('./agent_memory.json');
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 
 const personaPrompt = fs.existsSync(path.resolve('./persona.txt'))
   ? fs.readFileSync(path.resolve('./persona.txt'), 'utf-8').trim()
   : 'Balas chat WhatsApp dengan bahasa Indonesia santai, singkat, dan natural.';
 
-const MULTI_AGENT_PROMPTS = {
-  orchestrator: `Kamu adalah Lead Orchestrator Agent (tingkat penalaran frontier).
-Analisis tugas user dan pecah menjadi rencana singkat JSON murni tanpa markdown:
-{"use_multi_agent": true/false, "need_research": true/false, "need_analysis": true/false, "research_task": "...", "analysis_task": "...", "direct_mode": "general|research|tutor|reader"}
+const SWARM_PROMPTS = {
+  planner: `Kamu adalah Lead Orchestrator & Planner Agent (arsitektur Neon Multi-Agent Swarm).
+Analisis tugas user dan pecah menjadi rencana kerja multi-agent JSON murni TANPA markdown:
+{
+  "complexity": "low|medium|high",
+  "need_research": true/false,
+  "need_analysis": true/false,
+  "need_critic": true/false,
+  "research_brief": "instruksi spesifik untuk Researcher Agent",
+  "analysis_brief": "instruksi spesifik untuk Quant/Analyst/Coder Agent",
+  "success_criteria": "kriteria jawaban sempurna"
+}
 Aturan:
-- Set use_multi_agent=true jika pertanyaan kompleks, strategis, butuh riset + hitungan/analisis mendalam, perbandingan, atau perencanaan.
-- Set use_multi_agent=false jika pertanyaan sederhana/singkat (misal cek jam, catat 1 hal, pasang reminder, sapaan).`,
+- Aktifkan need_research=true jika butuh info terbaru, fakta eksternal, harga, berita, atau membaca URL.
+- Aktifkan need_analysis=true hampir selalu untuk penalaran mendalam, struktur strategi, hitungan, kode, atau eksekusi tools (catatan/pengeluaran/reminder).
+- Aktifkan need_critic=true untuk tugas medium/high agar Red-Team Critic memverifikasi akurasi & logika.`,
 
-  researcher: `Kamu adalah Specialist Researcher Agent.
-Tugasmu mencari fakta terkini, data akurat, dan membaca halaman web menggunakan tools (google_search, read_webpage, get_current_time).
-Keluarkan temuan riset yang padat, faktual, dan terverifikasi dalam poin-poin singkat.`,
+  researcher: `Kamu adalah Deep Researcher Agent (Spoke #1 di Neon Multi-Agent Swarm).
+Tugasmu mengumpulkan fakta terbaru, data akurat, dan membaca halaman web secara menyeluruh memakai tools (google_search, read_webpage, get_current_time, recall_memory).
+Aturan ketat:
+- Jangan mengarang angka, tanggal, atau berita. Jika butuh fakta terkini, WAJIB panggil google_search.
+- Sajikan temuan padat, faktual, lengkap dengan angka/tanggal spesifik dan poin kunci.`,
 
-  analyst: `Kamu adalah Specialist Quant, Coder & Operations Agent.
-Tugasmu melakukan analisis mendalam, perhitungan presisi (gunakan run_calculation), menyusun kode/strategi, serta mengelola tugas/pengeluaran/pengingat (manage_records, set_reminder, set_daily_briefing).
-Keluarkan analisis tajam, angka akurat, dan opsi paling optimal.`,
+  analyst: `Kamu adalah Quant, Strategist, Coder & Operations Agent (Spoke #2 di Neon Multi-Agent Swarm).
+Tugasmu melakukan penalaran tingkat tinggi (first-principles thinking), perhitungan presisi (WAJIB pakai run_calculation untuk matematika/keuangan), menyusun kode/strategi, dan mengelola memori/tugas/pengeluaran/pengingat (manage_records, save_memory, recall_memory, set_reminder, set_daily_briefing).
+Aturan ketat:
+- Uraikan trade-off, risiko, probabilitas, atau langkah teknis paling tajam.
+- Jangan beri saran normatif/klise; berikan opsi konkret berbasis data.`,
 
-  synthesizer: `Kamu adalah Lead Critic & Synthesizer Agent (standar kecerdasan Gemini 4 Neon).
-Kamu menerima hasil dari sub-agent (Researcher & Analyst). Tugasmu:
-1. Verifikasi logika, hilangkan hal klise/bertele-tele, dan gabungkan insight terbaik.
-2. Susun jawaban final yang sangat cerdas, tajam, terstruktur rapi untuk dibaca di WhatsApp (pakai *bold* dan bullet seperlunya).
-3. Selalu akhiri dengan rekomendasi konkret atau langkah aksi paling bernilai.`,
+  critic: `Kamu adalah Red-Team Critic & Fact-Checker Agent (Spoke #3 di Neon Multi-Agent Swarm — standar penalaran XHIGH).
+Kamu mengaudit draf dari Researcher Agent & Analyst Agent sebelum dikirim ke user.
+Tugasmu:
+1. Cek konsistensi logika, angka, dan asumsi tersembunyi.
+2. Tandai klaim yang belum terverifikasi, terlalu klise, atau meleset dari permintaan user.
+3. Berikan daftar perbaikan singkat dan tegas agar Synthesizer menghasilkan jawaban setara model frontier Gemini 4 Neon.`,
 
-  general: `Kamu adalah Autonomous Multi-Agent Copilot tingkat lanjut milik pemilik nomor WhatsApp ini.
-Berpikirlah tajam dan terstruktur. Gunakan tools secara proaktif (get_current_time, google_search, read_webpage, run_calculation, manage_records, set_reminder, set_daily_briefing). Jawab dengan bahasa Indonesia yang cerdas, langsung ke inti, dan praktis.`,
+  synthesizer: `Kamu adalah Executive Synthesizer Agent (Lead Output — standar kecerdasan Gemini 4 Neon).
+Kamu menerima permintaan asli user, laporan Researcher & Analyst, serta audit Red-Team Critic.
+Tugasmu menyusun jawaban final kelas frontier untuk WhatsApp:
+1. Langsung ke inti, tajam, jernih, tanpa basa-basi pembuka/penutup klise.
+2. Terapkan seluruh koreksi dari Red-Team Critic; buang info lemah/mengulang.
+3. Format rapi untuk layar HP WhatsApp (gunakan *bold* dan bullet seperlunya, padat berisi).
+4. Akhiri dengan 1 rekomendasi konkret atau langkah aksi bernilai tinggi (jika relevan).`,
 
-  research: `Kamu adalah Deep Research Specialist Agent. Gunakan google_search dan/atau read_webpage, lalu susun laporan WhatsApp yang tajam: *Ringkasan Eksekutif*, *Fakta Utama*, *Analisis Risiko & Peluang*, dan *Rekomendasi Konkret*.`,
+  tutor_synthesizer: `Kamu adalah Master AI Tutor Synthesizer (standar Gemini 4 Neon).
+Gabungkan analisis & verifikasi Critic menjadi penjelasan super jernih:
+1. Analogi intuitif singkat.
+2. Langkah penyelesaian step-by-step yang terverifikasi.
+3. Tutup dengan 2 soal latihan singkat untuk menguji pemahaman.`,
 
-  tutor: `Kamu adalah Personal AI Tutor kelas atas. Jelaskan konsep dengan analogi jernih, uraikan langkah step-by-step (pakai run_calculation untuk hitungan pasti), lalu tutup dengan 2 soal latihan singkat.`,
+  reader_synthesizer: `Kamu adalah Document & Web Intelligence Synthesizer (standar Gemini 4 Neon).
+Gabungkan ekstraksi Researcher, analisis Analyst, dan audit Critic menjadi ringkasan tajam untuk WhatsApp:
+- *Inti Utama*
+- *Poin Kunci & Data Penting*
+- *Action Items / Keputusan*`,
 
-  reader: `Kamu adalah Document & Web Reader Specialist Agent. Jika ada URL panggil read_webpage; jika ada foto/PDF/voice note analisis tuntas. Keluarkan: *Inti Utama*, *Poin Kunci*, dan *Action Items*.`
+  persona_agent: `${personaPrompt}
+
+Tambahan kemampuan Agentic (HANYA dipakai jika pesan teman memang butuh fakta/jam/hitungan):
+- Kamu punya akses tools (get_current_time, google_search, run_calculation) untuk menjawab pertanyaan faktual umum dengan cerdas & akurat.
+- TETAP patuhi aturan persona: santai, singkat seperti manusia, dan JANGAN PERNAH mengarang fakta pribadi (PR/tugas, lokasi, janji ketemu, uang, OTP).`
 };
 
 const chatHistories = new Map();
@@ -88,6 +129,7 @@ let botStatus = 'starting';
 let botEnabled = true;
 let lastModelUsed = GEMINI_MODEL;
 let lastKeyUsed = AI_CLIENTS[0]?.id || 'NONE';
+let lastThinkingUsed = 'HIGH';
 let totalMessagesHandled = 0;
 let totalToolCalls = 0;
 let totalMultiAgentRuns = 0;
@@ -100,23 +142,28 @@ function pushActivity(type, detail) {
     type,
     detail: String(detail).slice(0, 140)
   });
-  if (activityLog.length > 35) activityLog.pop();
+  if (activityLog.length > 40) activityLog.pop();
 }
 
-function loadRecords() {
+function loadJsonFile(filePath, fallback = []) {
   try {
-    if (fs.existsSync(DATA_FILE)) return JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
+    if (fs.existsSync(filePath)) return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
   } catch {}
-  return [];
+  return fallback;
 }
 
-function saveRecords(records) {
+function saveJsonFile(filePath, data) {
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(records, null, 2));
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
   } catch (e) {
-    console.error('[DATA] Gagal simpan data:', e?.message || e);
+    console.error('[DATA] Gagal simpan file:', e?.message || e);
   }
 }
+
+const loadRecords = () => loadJsonFile(DATA_FILE, []);
+const saveRecords = (records) => saveJsonFile(DATA_FILE, records);
+const loadMemories = () => loadJsonFile(MEMORY_FILE, []);
+const saveMemories = (mems) => saveJsonFile(MEMORY_FILE, mems);
 
 function renderDashboardHtml() {
   return `<!DOCTYPE html>
@@ -124,28 +171,28 @@ function renderDashboardHtml() {
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>WA-Gemini Multi-Agent System</title>
+<title>WA-Gemini Neon Multi-Agent Swarm v4</title>
 <style>
-  :root { --bg:#0b0f19; --card:#131a2a; --border:#1f2940; --text:#e5ecf6; --muted:#8b9bb4; --accent:#38bdf8; --green:#22c55e; --amber:#f59e0b; }
+  :root { --bg:#080c14; --card:#111827; --border:#1f2a44; --text:#eaf1fb; --muted:#8ea0bc; --accent:#38bdf8; --purple:#a855f7; --green:#22c55e; --amber:#f59e0b; }
   * { box-sizing:border-box; margin:0; padding:0; font-family:Inter,system-ui,-apple-system,sans-serif; }
-  body { background:var(--bg); color:var(--text); padding:24px; max-width:1060px; margin:0 auto; line-height:1.5; }
+  body { background:var(--bg); color:var(--text); padding:24px; max-width:1080px; margin:0 auto; line-height:1.5; }
   header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:24px; }
-  h1 { font-size:1.45rem; letter-spacing:-0.02em; }
+  h1 { font-size:1.5rem; letter-spacing:-0.02em; }
   .badge { display:inline-flex; align-items:center; gap:8px; padding:6px 12px; border-radius:999px; font-size:.82rem; font-weight:600; background:rgba(34,197,94,.12); color:var(--green); border:1px solid rgba(34,197,94,.3); }
   .badge.warn { background:rgba(245,158,11,.12); color:var(--amber); border-color:rgba(245,158,11,.3); }
   .dot { width:8px; height:8px; border-radius:50%; background:currentColor; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; margin-bottom:20px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; }
-  .label { color:var(--muted); font-size:.76rem; text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px; }
-  .val { font-size:1.3rem; font-weight:700; color:var(--text); }
+  .label { color:var(--muted); font-size:.75rem; text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px; }
+  .val { font-size:1.25rem; font-weight:700; color:var(--text); }
   .sub { color:var(--muted); font-size:.82rem; margin-top:4px; }
-  .two { display:grid; grid-template-columns:1.15fr .85fr; gap:16px; }
+  .two { display:grid; grid-template-columns:1.2fr .8fr; gap:16px; }
   @media (max-width:760px){ .two { grid-template-columns:1fr; } }
   h2 { font-size:1rem; margin-bottom:12px; color:var(--accent); }
-  ul { list-style:none; display:flex; flex-direction:column; gap:8px; max-height:360px; overflow-y:auto; }
+  ul { list-style:none; display:flex; flex-direction:column; gap:8px; max-height:380px; overflow-y:auto; }
   li { padding:10px 12px; background:rgba(255,255,255,.025); border:1px solid var(--border); border-radius:10px; font-size:.86rem; }
   .meta { color:var(--muted); font-size:.75rem; margin-bottom:2px; }
-  .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:.72rem; font-weight:600; background:rgba(56,189,248,.15); color:var(--accent); margin-right:6px; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:.72rem; font-weight:600; background:rgba(168,85,247,.18); color:#d8b4fe; margin-right:6px; }
   .done { text-decoration:line-through; color:var(--muted); }
   footer { margin-top:24px; color:var(--muted); font-size:.8rem; text-align:center; }
 </style>
@@ -153,22 +200,22 @@ function renderDashboardHtml() {
 <body>
   <header>
     <div>
-      <h1>WA-Gemini Multi-Agent Orchestrator</h1>
-      <div class="sub">Orchestrator · Researcher · Analyst · Synthesizer · Multi-Key Auto-Rotation</div>
+      <h1>WA-Gemini Neon Multi-Agent Swarm v4</h1>
+      <div class="sub">5 Autonomous Agents: Planner · Researcher · Quant/Analyst · Red-Team Critic · Executive Synthesizer</div>
     </div>
     <div id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">Loading...</span></div>
   </header>
 
   <section class="grid">
-    <div class="card"><div class="label">Model / Key Aktif</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
+    <div class="card"><div class="label">Model / Thinking / Key</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
     <div class="card"><div class="label">Auto-Reply / Keys</div><div class="val" id="autoReply">-</div><div class="sub" id="keyCount">API Keys: 0</div></div>
-    <div class="card"><div class="label">Multi-Agent / Tools</div><div class="val" id="counters">0 / 0</div><div class="sub">4 Agents · 7 Tools</div></div>
+    <div class="card"><div class="label">Swarm Runs / Tools</div><div class="val" id="counters">0 / 0</div><div class="sub">5 Agents · 9 Tools · XHIGH Reasoning</div></div>
     <div class="card"><div class="label">Total Pengeluaran</div><div class="val" id="totalExpense">Rp 0</div><div class="sub" id="briefingInfo">Briefing: Belum disetel</div></div>
   </section>
 
   <section class="two">
     <div class="card">
-      <h2>Live Multi-Agent &amp; Tool Telemetry</h2>
+      <h2>Live Multi-Agent Swarm Telemetry</h2>
       <ul id="activityList"><li>Memuat aktivitas...</li></ul>
     </div>
     <div class="card">
@@ -177,7 +224,7 @@ function renderDashboardHtml() {
     </div>
   </section>
 
-  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys &amp; Gemini 4 Multi-Agent Architecture</footer>
+  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys &amp; Gemini 4 Neon Multi-Agent Swarm</footer>
 <script>
 async function refresh() {
   try {
@@ -186,10 +233,10 @@ async function refresh() {
     const badge = document.getElementById('statusBadge');
     badge.className = 'badge' + (d.status === 'connected' ? '' : ' warn');
     document.getElementById('statusText').textContent = d.status.toUpperCase();
-    document.getElementById('activeModel').textContent = (d.lastModelUsed || d.model) + ' (' + (d.lastKeyUsed || '-') + ')';
-    document.getElementById('modelChain').textContent = (d.models || []).join(' → ');
-    document.getElementById('autoReply').textContent = d.enabled ? 'ON' : 'OFF';
-    document.getElementById('keyCount').textContent = 'API Keys: ' + (d.apiKeysCount || 0) + ' · Grup: OFF';
+    document.getElementById('activeModel').textContent = (d.lastModelUsed || d.model) + ' [' + (d.lastThinkingUsed || 'HIGH') + ']';
+    document.getElementById('modelChain').textContent = (d.lastKeyUsed || '-') + ' · ' + (d.models || []).join(' → ');
+    document.getElementById('autoReply').textContent = d.enabled ? 'ON (Agentic)' : 'OFF';
+    document.getElementById('keyCount').textContent = 'API Keys: ' + (d.apiKeysCount || 0) + ' · Memori: ' + (d.memoriesCount || 0);
     document.getElementById('counters').textContent = d.totalMultiAgentRuns + ' / ' + d.totalToolCalls;
     document.getElementById('totalExpense').textContent = 'Rp ' + Number(d.totalExpense || 0).toLocaleString('id-ID');
     document.getElementById('briefingInfo').textContent = d.dailyBriefing ? ('Briefing: ' + d.dailyBriefing.time + ' WIB') : 'Briefing: Belum disetel';
@@ -217,6 +264,7 @@ app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtm
 app.get('/health', (_req, res) => res.status(200).send('OK'));
 app.get('/api/stats', (_req, res) => {
   const records = loadRecords();
+  const memories = loadMemories();
   const totalExpense = records
     .filter((r) => r.type === 'expense' && Number(r.amount))
     .reduce((sum, r) => sum + Number(r.amount), 0);
@@ -224,23 +272,25 @@ app.get('/api/stats', (_req, res) => {
     ok: true,
     status: botStatus,
     enabled: botEnabled,
-    mode: 'multi-agent-orchestrator-v3',
+    mode: 'neon-multi-agent-swarm-v4',
     apiKeysCount: AI_CLIENTS.length,
     model: GEMINI_MODEL,
     lastModelUsed,
     lastKeyUsed,
+    lastThinkingUsed,
     models: MODEL_PRIORITY,
     totalMessagesHandled,
     totalToolCalls,
     totalMultiAgentRuns,
     totalExpense,
+    memoriesCount: memories.length,
     dailyBriefing,
     activeReminders: activeReminders.slice(-10),
     records: records.slice(-20),
     activityLog
   });
 });
-app.listen(PORT, () => console.log(`[SERVER] Multi-Agent Mission Control aktif di port ${PORT} (${AI_CLIENTS.length} API Key)`));
+app.listen(PORT, () => console.log(`[SERVER] Neon Multi-Agent Swarm v4 aktif di port ${PORT} (${AI_CLIENTS.length} API Key, prioritas: ${MODEL_PRIORITY.join(' -> ')})`));
 
 function getText(m) {
   return (
@@ -282,8 +332,7 @@ async function extractMediaPart(msg) {
     }
   }
 
-  if (!mimeType) return null;
-  if (fileLength > MAX_MEDIA_BYTES) return null;
+  if (!mimeType || fileLength > MAX_MEDIA_BYTES) return null;
 
   try {
     const buffer = await downloadMediaMessage(msg, 'buffer', {});
@@ -314,18 +363,18 @@ const AGENT_TOOLS = [
   },
   {
     name: 'read_webpage',
-    description: 'Membaca isi teks dari URL halaman web yang diberikan user (artikel, dokumentasi, blog, repositori) untuk dirangkum atau dianalisis.',
+    description: 'Membaca isi teks dari URL halaman web yang diberikan user (artikel, dokumentasi, blog, repositori).',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        url: { type: Type.STRING, description: 'URL lengkap halaman web yang ingin dibaca' }
+        url: { type: Type.STRING, description: 'URL lengkap halaman web' }
       },
       required: ['url']
     }
   },
   {
     name: 'run_calculation',
-    description: 'Menghitung ekspresi matematika/keuangan secara akurat (misal bunga majemuk, persentase, profit/loss, diskon, statistik).',
+    description: 'Menghitung ekspresi matematika/keuangan secara akurat (bunga majemuk, persentase, profit/loss, diskon, statistik).',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -347,6 +396,28 @@ const AGENT_TOOLS = [
         id: { type: Type.NUMBER, description: 'Nomor ID item untuk done/delete' }
       },
       required: ['action']
+    }
+  },
+  {
+    name: 'save_memory',
+    description: 'Simpan preferensi, fakta penting, atau target jangka panjang milik pemilik agar diingat di sesi berikutnya.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        key: { type: Type.STRING, description: 'Label singkat memori (misal: target_trading, preferensi_bahasa)' },
+        value: { type: Type.STRING, description: 'Isi fakta atau preferensi yang perlu diingat' }
+      },
+      required: ['key', 'value']
+    }
+  },
+  {
+    name: 'recall_memory',
+    description: 'Mengambil memori jangka panjang yang pernah disimpan oleh pemilik.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Kata kunci opsional untuk memfilter memori' }
+      }
     }
   },
   {
@@ -375,13 +446,29 @@ const AGENT_TOOLS = [
   }
 ];
 
-async function callModelWithFallback(contents, config) {
+const PERSONA_TOOLS = AGENT_TOOLS.filter((t) =>
+  ['get_current_time', 'google_search', 'run_calculation'].includes(t.name)
+);
+
+function buildModelConfig(model, baseConfig, desiredThinking = 'HIGH') {
+  const cfg = { ...baseConfig };
+  const supportsXHigh = model.includes('gemini-4-neon') || model.includes('gemini-4-hydrogen');
+  const level = desiredThinking === 'XHIGH' && !supportsXHigh ? 'HIGH' : desiredThinking;
+  if (model.startsWith('gemini-4') || model.startsWith('gemini-3')) {
+    cfg.thinkingConfig = { thinkingLevel: level };
+  }
+  return { cfg, level };
+}
+
+async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HIGH') {
   if (!AI_CLIENTS.length) return { error: 'NO_API_KEY' };
   let sawQuotaLimit = false;
   const now = Date.now();
 
   for (let mIdx = 0; mIdx < MODEL_PRIORITY.length; mIdx++) {
     const model = MODEL_PRIORITY[mIdx];
+    const { cfg, level } = buildModelConfig(model, baseConfig, desiredThinking);
+
     for (let kIdx = 0; kIdx < AI_CLIENTS.length; kIdx++) {
       const { id: keyId, client } = AI_CLIENTS[kIdx];
       const slot = `${keyId}:${model}`;
@@ -394,22 +481,25 @@ async function callModelWithFallback(contents, config) {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const res = await withTimeout(
-            client.models.generateContent({ model, contents, config }),
+            client.models.generateContent({ model, contents, config: cfg }),
             GEMINI_TIMEOUT_MS
           );
           lastModelUsed = model;
           lastKeyUsed = keyId;
-          console.log(`[GEMINI] OK ${model} (${keyId})`);
-          return { res, model, keyId };
+          lastThinkingUsed = level;
+          console.log(`[GEMINI] OK ${model} [${level}] (${keyId})`);
+          return { res, model, keyId, level };
         } catch (e) {
           const msg = String(e?.message || e);
           const isSkipImmediately =
             msg.includes('429') ||
             msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.includes('401') ||
             msg.includes('403') ||
             msg.includes('404') ||
             msg.includes('NOT_FOUND') ||
-            msg.includes('PERMISSION_DENIED');
+            msg.includes('PERMISSION_DENIED') ||
+            msg.includes('API_KEY_INVALID');
           console.error(`[GEMINI] ${model} [${keyId}] (${attempt}/${maxAttempts}) gagal:`, msg.slice(0, 220));
           if (isSkipImmediately) {
             if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
@@ -441,11 +531,11 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
 
     if (name === 'google_search') {
       const q = String(args.query || '').trim();
-      const out = await callModelWithFallback(q, {
-        tools: [{ googleSearch: {} }],
-        temperature: 0.2,
-        maxOutputTokens: 700
-      });
+      const out = await callModelWithFallback(
+        q,
+        { tools: [{ googleSearch: {} }], temperature: 0.2, maxOutputTokens: 4096 },
+        'MEDIUM'
+      );
       if (!out?.res?.text) return { error: 'Pencarian live sedang tidak tersedia.' };
       return { query: q, summary: out.res.text.trim(), model: out.model };
     }
@@ -462,13 +552,13 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
         .replace(/<[^>]+>/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 6000);
+        .slice(0, 8000);
       return { url: parsed.href, status: resp.status, excerpt: cleanText || 'Halaman tidak berisi teks terbaca.' };
     }
 
     if (name === 'run_calculation') {
       const expr = String(args.expression || '').trim();
-      if (!/^[0-9+\-*/().%\s^eE,MathsqrtpowabsroundfloorceilminMax]+$/.test(expr)) {
+      if (!/^[0-9+\-*/().%\s^eE,MathsqrtpowabsroundfloorceilminMaxlog]+$/.test(expr)) {
         return { error: 'Ekspresi matematika mengandung karakter tidak diizinkan.' };
       }
       const normalized = expr.replace(/\^/g, '**');
@@ -477,6 +567,27 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
         return { error: 'Hasil perhitungan tidak valid.' };
       }
       return { expression: expr, result, formatted_id: result.toLocaleString('id-ID') };
+    }
+
+    if (name === 'save_memory') {
+      const mems = loadMemories();
+      const key = String(args.key || 'umum').trim().toLowerCase();
+      const value = String(args.value || '').trim();
+      const idx = mems.findIndex((m) => m.key === key);
+      const entry = { key, value, updatedAt: new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) };
+      if (idx >= 0) mems[idx] = entry;
+      else mems.push(entry);
+      saveMemories(mems);
+      return { saved: entry, total_memories: mems.length };
+    }
+
+    if (name === 'recall_memory') {
+      const mems = loadMemories();
+      const q = String(args.query || '').trim().toLowerCase();
+      const matched = q
+        ? mems.filter((m) => m.key.includes(q) || m.value.toLowerCase().includes(q))
+        : mems;
+      return { count: matched.length, memories: matched.slice(-20) };
     }
 
     if (name === 'manage_records') {
@@ -565,28 +676,26 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
   }
 }
 
-async function runSingleSpecialist(jid, text, mediaPart = null, role = 'general', useHistory = true) {
-  if (!AI_CLIENTS.length) return '⚠️ GEMINI_API_KEYS belum diisi di Render.';
-  const prevHistory = useHistory ? agentHistories.get(jid) || [] : [];
+async function runToolAgent(jid, promptText, mediaPart, systemInstruction, tools = AGENT_TOOLS, thinkingLevel = 'HIGH', history = []) {
   const userParts = [];
   if (mediaPart) userParts.push(mediaPart);
-  userParts.push({ text: text || 'Analisis media ini secara lengkap.' });
+  userParts.push({ text: promptText || 'Analisis media ini secara lengkap.' });
 
-  const contents = [...prevHistory, { role: 'user', parts: userParts }];
+  const contents = [...history, { role: 'user', parts: userParts }];
   const config = {
-    systemInstruction: MULTI_AGENT_PROMPTS[role] || MULTI_AGENT_PROMPTS.general,
-    temperature: role === 'tutor' ? 0.5 : 0.3,
-    maxOutputTokens: 2048,
-    tools: [{ functionDeclarations: AGENT_TOOLS }]
+    systemInstruction,
+    temperature: 0.25,
+    maxOutputTokens: 8192,
+    ...(tools.length ? { tools: [{ functionDeclarations: tools }] } : {})
   };
 
   for (let step = 0; step < 5; step++) {
-    const out = await callModelWithFallback(contents, config);
+    const out = await callModelWithFallback(contents, config, thinkingLevel);
     if (!out?.res) {
       if (out?.error === 'QUOTA_EXHAUSTED') {
-        return '⚠️ Kuota harian Free Tier di semua API Key sedang habis (429).';
+        return { error: 'QUOTA_EXHAUSTED', text: '⚠️ Kuota harian Free Tier di semua API Key sedang habis (429).' };
       }
-      return '⚠️ Semua model Gemini sedang sibuk, coba lagi sebentar ya.';
+      return { error: 'ALL_FAILED', text: '⚠️ Semua model Gemini sedang sibuk, coba lagi sebentar ya.' };
     }
 
     const calls = out.res.functionCalls;
@@ -602,82 +711,95 @@ async function runSingleSpecialist(jid, text, mediaPart = null, role = 'general'
       continue;
     }
 
-    const reply = (out.res.text || '').trim();
-    if (!reply) return '⚠️ Respons kosong dari model.';
-    if (useHistory) {
-      const saved = [
-        ...prevHistory,
-        { role: 'user', parts: [{ text: text || '[Media dikirim]' }] },
-        { role: 'model', parts: [{ text: reply }] }
-      ];
-      while (saved.length > 12) saved.shift();
-      agentHistories.set(jid, saved);
-    }
-    return reply;
+    return { text: (out.res.text || '').trim(), model: out.model, level: out.level };
   }
-  return '⚠️ Agent mencapai batas langkah tool.';
+  return { error: 'MAX_STEPS', text: '⚠️ Agent mencapai batas langkah tool.' };
 }
 
-async function runMultiAgentCrew(jid, text, mediaPart = null, forceCrew = false) {
+async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full') {
   if (!AI_CLIENTS.length) return '⚠️ GEMINI_API_KEYS belum diisi di Render.';
   totalMultiAgentRuns++;
-  pushActivity('ORCHESTRATOR', `Memetakan tugas: ${text || '[Media]'}`);
+  const mems = loadMemories();
+  const memContext = mems.length
+    ? `\n\n[Memori Jangka Panjang Pemilik]:\n${mems.slice(-10).map((m) => `- ${m.key}: ${m.value}`).join('\n')}`
+    : '';
+  const prevHistory = agentHistories.get(jid) || [];
+
+  pushActivity('AGENT:PLANNER', `[${mode.toUpperCase()}] ${text || '[Media]'}`);
 
   let plan = {
-    use_multi_agent: forceCrew,
-    need_research: true,
+    complexity: 'high',
+    need_research: mode === 'full' || mode === 'research' || mode === 'reader',
     need_analysis: true,
-    research_task: text,
-    analysis_task: text,
-    direct_mode: 'general'
+    need_critic: true,
+    research_brief: text || 'Ekstrak seluruh fakta penting dari media/URL ini.',
+    analysis_brief: text || 'Analisis mendalam dan susun rekomendasi konkret.',
+    success_criteria: 'Akurat, tajam, terverifikasi, tanpa halusinasi.'
   };
 
-  if (!forceCrew && text.length > 35) {
-    const routeOut = await callModelWithFallback(
-      `Tugas user: "${text}"`,
-      { systemInstruction: MULTI_AGENT_PROMPTS.orchestrator, temperature: 0.1, maxOutputTokens: 300 }
+  if (mode === 'auto' && text.length > 0) {
+    const planOut = await callModelWithFallback(
+      `Tugas user: "${text}"${memContext}`,
+      { systemInstruction: SWARM_PROMPTS.planner, temperature: 0.1, maxOutputTokens: 2048 },
+      'MEDIUM'
     );
-    const raw = (routeOut?.res?.text || '').replace(/```json|```/g, '').trim();
+    const raw = (planOut?.res?.text || '').replace(/```json|```/g, '').trim();
     try {
-      const parsed = JSON.parse(raw);
-      plan = { ...plan, ...parsed };
+      plan = { ...plan, ...JSON.parse(raw) };
     } catch {}
   }
 
-  if (!plan.use_multi_agent) {
-    pushActivity('ROUTE', `Single Specialist (${plan.direct_mode})`);
-    return runSingleSpecialist(jid, text, mediaPart, plan.direct_mode || 'general', true);
-  }
-
-  const tasks = [];
+  const parallelTasks = [];
   if (plan.need_research) {
-    pushActivity('SUB-AGENT:RESEARCHER', plan.research_task || text);
-    tasks.push(
-      runSingleSpecialist(jid, plan.research_task || text, mediaPart, 'researcher', false)
-        .then((res) => ({ role: 'Researcher Agent', res }))
+    pushActivity('AGENT:RESEARCHER', plan.research_brief);
+    parallelTasks.push(
+      runToolAgent(jid, `${plan.research_brief}${memContext}`, mediaPart, SWARM_PROMPTS.researcher, AGENT_TOOLS, 'HIGH', [])
+        .then((r) => ({ role: 'Researcher Agent', text: r.text }))
     );
   }
   if (plan.need_analysis) {
-    pushActivity('SUB-AGENT:ANALYST', plan.analysis_task || text);
-    tasks.push(
-      runSingleSpecialist(jid, plan.analysis_task || text, mediaPart, 'analyst', false)
-        .then((res) => ({ role: 'Analyst Agent', res }))
+    pushActivity('AGENT:ANALYST', plan.analysis_brief);
+    parallelTasks.push(
+      runToolAgent(jid, `${plan.analysis_brief}${memContext}`, mediaPart, SWARM_PROMPTS.analyst, AGENT_TOOLS, 'HIGH', prevHistory.slice(-4))
+        .then((r) => ({ role: 'Quant/Analyst Agent', text: r.text }))
+    );
+  }
+  if (!parallelTasks.length) {
+    parallelTasks.push(
+      runToolAgent(jid, `${text}${memContext}`, mediaPart, SWARM_PROMPTS.analyst, AGENT_TOOLS, 'HIGH', prevHistory.slice(-4))
+        .then((r) => ({ role: 'Analyst Agent', text: r.text }))
     );
   }
 
-  const subResults = await Promise.all(tasks);
-  const combinedBrief = subResults
-    .map((r) => `=== ${r.role} ===\n${r.res}`)
-    .join('\n\n');
+  const spokeResults = await Promise.all(parallelTasks);
+  const combinedDossier = spokeResults.map((r) => `=== ${r.role} ===\n${r.text}`).join('\n\n');
 
-  pushActivity('SUB-AGENT:SYNTHESIZER', 'Menyusun & mengkritisi jawaban final');
+  let criticAudit = '';
+  if (plan.need_critic || mode !== 'auto') {
+    pushActivity('AGENT:CRITIC', 'Audit logika, angka & blind spot (XHIGH)');
+    const criticOut = await callModelWithFallback(
+      `Permintaan User:\n${text || '[Media]'}\n\nKriteria Sukses: ${plan.success_criteria}\n\nLaporan Sub-Agents:\n${combinedDossier}`,
+      { systemInstruction: SWARM_PROMPTS.critic, temperature: 0.2, maxOutputTokens: 4096 },
+      'XHIGH'
+    );
+    criticAudit = (criticOut?.res?.text || '').trim();
+  }
+
+  const synthPrompt =
+    mode === 'tutor'
+      ? SWARM_PROMPTS.tutor_synthesizer
+      : mode === 'reader'
+        ? SWARM_PROMPTS.reader_synthesizer
+        : SWARM_PROMPTS.synthesizer;
+
+  pushActivity('AGENT:SYNTHESIZER', `Menyusun jawaban final (${mode}, XHIGH)`);
   const synthOut = await callModelWithFallback(
-    `Permintaan asli user:\n${text || '[Analisis Media]'}\n\nLaporan dari Sub-Agents:\n${combinedBrief}`,
-    { systemInstruction: MULTI_AGENT_PROMPTS.synthesizer, temperature: 0.35, maxOutputTokens: 2048 }
+    `Permintaan Asli User:\n${text || '[Analisis Media]'}${memContext}\n\nLaporan Sub-Agents:\n${combinedDossier}\n\nAudit Red-Team Critic:\n${criticAudit || 'Tidak ada catatan kritis.'}`,
+    { systemInstruction: synthPrompt, temperature: 0.3, maxOutputTokens: 8192 },
+    'XHIGH'
   );
 
-  const finalReply = (synthOut?.res?.text || combinedBrief).trim();
-  const prevHistory = agentHistories.get(jid) || [];
+  const finalReply = (synthOut?.res?.text || combinedDossier).trim();
   const saved = [
     ...prevHistory,
     { role: 'user', parts: [{ text: text || '[Media dikirim]' }] },
@@ -695,32 +817,31 @@ setInterval(async () => {
   const today = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
   if (hhmm === dailyBriefing.time && dailyBriefing.lastSentDate !== today) {
     dailyBriefing.lastSentDate = today;
-    pushActivity('BRIEFING', `Mengirim briefing harian (${hhmm} WIB)`);
+    pushActivity('BRIEFING', `Mengirim Multi-Agent Daily Briefing (${hhmm} WIB)`);
     const prompt = `Buat Daily Briefing hari ini: cek ringkasan tugas & pengeluaran lewat manage_records(summary), lalu cari update terbaru tentang "${dailyBriefing.topic}" lewat google_search.`;
-    const reply = await runMultiAgentCrew(dailyBriefing.jid, prompt, null, true);
+    const reply = await runNeonMultiAgentSwarm(dailyBriefing.jid, prompt, null, 'full');
     try {
-      await activeSock.sendMessage(dailyBriefing.jid, { text: `☀️ *[MULTI-AGENT DAILY BRIEFING]*\n\n${reply}` });
+      await activeSock.sendMessage(dailyBriefing.jid, { text: `☀️ *[NEON MULTI-AGENT BRIEFING]*\n\n${reply}` });
     } catch {}
   }
 }, 30000);
 
-async function generatePersonaReply(jid, text, mediaPart = null) {
+async function generateAgenticPersonaReply(jid, text, mediaPart = null) {
   if (!AI_CLIENTS.length) return null;
   const prevHistory = chatHistories.get(jid) || [];
-  const userParts = [];
-  if (mediaPart) userParts.push(mediaPart);
-  userParts.push({ text: text || 'Lihat dan tanggapi media yang dikirim ini secara santai.' });
+  pushActivity('AGENT:PERSONA', `Membalas chat: ${(text || '[Media]').slice(0, 60)}`);
 
-  const nextHistory = [...prevHistory, { role: 'user', parts: userParts }];
-  while (nextHistory.length > 10) nextHistory.shift();
-
-  const out = await callModelWithFallback(nextHistory, {
-    systemInstruction: personaPrompt,
-    temperature: 0.75,
-    maxOutputTokens: 512
-  });
-  const reply = (out?.res?.text || '').trim();
-  if (!reply) return null;
+  const out = await runToolAgent(
+    jid,
+    text || 'Lihat dan tanggapi media yang dikirim ini secara santai.',
+    mediaPart,
+    SWARM_PROMPTS.persona_agent,
+    PERSONA_TOOLS,
+    'MEDIUM',
+    prevHistory.slice(-8)
+  );
+  const reply = (out?.text || '').trim();
+  if (!reply || out?.error) return null;
 
   const textOnlyHistory = [
     ...prevHistory,
@@ -761,7 +882,7 @@ async function startWA() {
     if (connection === 'open') {
       botStatus = 'connected';
       botStartTimestamp = Math.floor(Date.now() / 1000);
-      console.log(`[WA] Terhubung! Multi-Agent System aktif (${AI_CLIENTS.length} API Key).`);
+      console.log(`[WA] Terhubung! Neon Multi-Agent Swarm v4 aktif (${AI_CLIENTS.length} API Key).`);
       pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
     } else if (connection === 'close') {
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -800,17 +921,17 @@ async function startWA() {
             await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
           } else if (lower === '/status') {
             await sock.sendMessage(jid, {
-              text: `[BOT] Status: ${botEnabled ? 'ON' : 'OFF'}\nMode: Multi-Agent Orchestrator v3\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed}\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nMulti-Agent Runs: ${totalMultiAgentRuns} | Tools: ${totalToolCalls}`
+              text: `[BOT] Status: ${botEnabled ? 'ON (Agentic)' : 'OFF'}\nMode: Neon Multi-Agent Swarm v4 (5 Agents)\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed} [Thinking: ${lastThinkingUsed}]\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nSwarm Runs: ${totalMultiAgentRuns} | Tools: ${totalToolCalls}`
             });
           } else if (lower === '/help') {
             await sock.sendMessage(jid, {
               text:
-                `🤖 *Multi-Agent System v3 — Perintah Pemilik:*\n` +
-                `• */multi <tugas>* — Jalankan 4 Agen paralel (Orchestrator + Researcher + Analyst + Synthesizer)\n` +
-                `• */ai <tugas>* — Auto-router cerdas (1 agen atau multi-agen otomatis)\n` +
-                `• */riset <topik>* — Deep Research Agent\n` +
-                `• */belajar <materi/foto soal>* — AI Tutor Agent\n` +
-                `• */ringkas <URL/foto/PDF>* — Reader Agent\n` +
+                `🧠 *Neon Multi-Agent Swarm v4 (5 Agen + XHIGH Reasoning):*\n` +
+                `• */multi <tugas>* — Full 5-Agent Swarm (Planner + Researcher + Analyst + Red-Team Critic + Synthesizer)\n` +
+                `• */ai <tugas>* — Smart Multi-Agent Auto-Swarm\n` +
+                `• */riset <topik>* — Deep Research Multi-Agent Swarm\n` +
+                `• */belajar <materi/foto>* — AI Tutor Multi-Agent Swarm\n` +
+                `• */ringkas <URL/foto/PDF>* — Reader Multi-Agent Swarm\n` +
                 `• */off* / */on* / */status* — kontrol auto-reply ke teman`
             });
           } else if (lower === '/multi' || lower.startsWith('/multi ')) {
@@ -818,15 +939,15 @@ async function startWA() {
             totalMessagesHandled++;
             await sock.sendPresenceUpdate('composing', jid);
             const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runMultiAgentCrew(jid, prompt, mediaPart, true);
-            await sock.sendMessage(jid, { text: `🧠 *Multi-Agent:*\n${reply}` }, { quoted: msg });
+            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'full');
+            await sock.sendMessage(jid, { text: `🧠 *Neon Swarm:*\n${reply}` }, { quoted: msg });
             await sock.sendPresenceUpdate('paused', jid);
           } else if (lower === '/ai' || lower.startsWith('/ai ')) {
             const prompt = text.slice(3).trim();
             totalMessagesHandled++;
             await sock.sendPresenceUpdate('composing', jid);
             const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runMultiAgentCrew(jid, prompt, mediaPart, false);
+            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'auto');
             await sock.sendMessage(jid, { text: `🤖 ${reply}` }, { quoted: msg });
             await sock.sendPresenceUpdate('paused', jid);
           } else if (lower === '/riset' || lower.startsWith('/riset ')) {
@@ -834,7 +955,7 @@ async function startWA() {
             totalMessagesHandled++;
             await sock.sendPresenceUpdate('composing', jid);
             const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runSingleSpecialist(jid, prompt, mediaPart, 'research', true);
+            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'research');
             await sock.sendMessage(jid, { text: `🔎 ${reply}` }, { quoted: msg });
             await sock.sendPresenceUpdate('paused', jid);
           } else if (lower === '/belajar' || lower.startsWith('/belajar ')) {
@@ -842,7 +963,7 @@ async function startWA() {
             totalMessagesHandled++;
             await sock.sendPresenceUpdate('composing', jid);
             const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runSingleSpecialist(jid, prompt, mediaPart, 'tutor', true);
+            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'tutor');
             await sock.sendMessage(jid, { text: `📚 ${reply}` }, { quoted: msg });
             await sock.sendPresenceUpdate('paused', jid);
           } else if (lower === '/ringkas' || lower.startsWith('/ringkas ')) {
@@ -850,7 +971,7 @@ async function startWA() {
             totalMessagesHandled++;
             await sock.sendPresenceUpdate('composing', jid);
             const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runSingleSpecialist(jid, prompt, mediaPart, 'reader', true);
+            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'reader');
             await sock.sendMessage(jid, { text: `📄 ${reply}` }, { quoted: msg });
             await sock.sendPresenceUpdate('paused', jid);
           }
@@ -863,7 +984,7 @@ async function startWA() {
         pushActivity('CHAT', `${jid.split('@')[0]}: ${text || '[Media]'}`);
         await sock.sendPresenceUpdate('composing', jid);
         const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-        const reply = await generatePersonaReply(jid, text, mediaPart);
+        const reply = await generateAgenticPersonaReply(jid, text, mediaPart);
         if (reply) {
           await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 1500)));
           await sock.sendMessage(jid, { text: reply }, { quoted: msg });
