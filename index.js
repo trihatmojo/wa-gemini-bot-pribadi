@@ -15,7 +15,17 @@ import makeWASocket, {
 import { GoogleGenAI, Type } from '@google/genai';
 
 const PORT = Number(process.env.PORT || 3000);
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const RAW_API_KEYS = [process.env.GEMINI_API_KEYS || '', process.env.GEMINI_API_KEY || '']
+  .join(',')
+  .split(/[\n,;]+/)
+  .map((k) => k.trim())
+  .filter(Boolean);
+const GEMINI_KEYS = [...new Set(RAW_API_KEYS)];
+const AI_CLIENTS = GEMINI_KEYS.map((apiKey, idx) => ({
+  id: `KEY#${idx + 1}`,
+  client: new GoogleGenAI({ apiKey })
+}));
+
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
 const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.8-flash,gemini-3.6-flash')
   .split(',')
@@ -28,6 +38,7 @@ const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'tr
 const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const DATA_FILE = path.resolve('./agent_data.json');
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 
 const personaPrompt = fs.existsSync(path.resolve('./persona.txt'))
   ? fs.readFileSync(path.resolve('./persona.txt'), 'utf-8').trim()
@@ -63,15 +74,16 @@ Keluarkan hasil dalam format:
 *Action Items / Hal yang Perlu Diperhatikan* (jika ada)`
 };
 
-const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 const chatHistories = new Map();
 const agentHistories = new Map();
+const quotaCooldowns = new Map();
 const activityLog = [];
 const activeReminders = [];
 let dailyBriefing = null;
 let botStatus = 'starting';
 let botEnabled = true;
 let lastModelUsed = GEMINI_MODEL;
+let lastKeyUsed = AI_CLIENTS[0]?.id || 'NONE';
 let totalMessagesHandled = 0;
 let totalToolCalls = 0;
 let botStartTimestamp = Math.floor(Date.now() / 1000);
@@ -137,30 +149,30 @@ function renderDashboardHtml() {
   <header>
     <div>
       <h1>WA-Gemini Autonomous AI Agent</h1>
-      <div class="sub">Multimodal · Multi-Step Tool Calling · Proactive Briefings</div>
+      <div class="sub">Multimodal · Multi-Key Auto-Rotation · 7 Tools · Proactive Briefings</div>
     </div>
     <div id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">Loading...</span></div>
   </header>
 
   <section class="grid">
-    <div class="card"><div class="label">Model Aktif</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
-    <div class="card"><div class="label">Auto-Reply Teman</div><div class="val" id="autoReply">-</div><div class="sub">Grup WA: Diabaikan</div></div>
+    <div class="card"><div class="label">Model / Key Aktif</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
+    <div class="card"><div class="label">Auto-Reply Teman</div><div class="val" id="autoReply">-</div><div class="sub" id="keyCount">API Keys: 0</div></div>
     <div class="card"><div class="label">Pesan / Tool Calls</div><div class="val" id="counters">0 / 0</div><div class="sub">7 Tools Aktif</div></div>
     <div class="card"><div class="label">Total Pengeluaran</div><div class="val" id="totalExpense">Rp 0</div><div class="sub" id="briefingInfo">Briefing: Belum disetel</div></div>
   </section>
 
   <section class="two">
     <div class="card">
-      <h2>Live Agent & Tool Activity</h2>
+      <h2>Live Agent &amp; Tool Activity</h2>
       <ul id="activityList"><li>Memuat aktivitas...</li></ul>
     </div>
     <div class="card">
-      <h2>Tasks, Notes & Expenses</h2>
+      <h2>Tasks, Notes &amp; Expenses</h2>
       <ul id="recordsList"><li>Memuat catatan...</li></ul>
     </div>
   </section>
 
-  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys & Gemini API</footer>
+  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys &amp; Gemini API</footer>
 <script>
 async function refresh() {
   try {
@@ -169,9 +181,10 @@ async function refresh() {
     const badge = document.getElementById('statusBadge');
     badge.className = 'badge' + (d.status === 'connected' ? '' : ' warn');
     document.getElementById('statusText').textContent = d.status.toUpperCase();
-    document.getElementById('activeModel').textContent = d.lastModelUsed || d.model;
+    document.getElementById('activeModel').textContent = (d.lastModelUsed || d.model) + ' (' + (d.lastKeyUsed || '-') + ')';
     document.getElementById('modelChain').textContent = (d.models || []).join(' → ');
     document.getElementById('autoReply').textContent = d.enabled ? 'ON' : 'OFF';
+    document.getElementById('keyCount').textContent = 'API Keys: ' + (d.apiKeysCount || 0) + ' · Grup: OFF';
     document.getElementById('counters').textContent = d.totalMessagesHandled + ' / ' + d.totalToolCalls;
     document.getElementById('totalExpense').textContent = 'Rp ' + Number(d.totalExpense || 0).toLocaleString('id-ID');
     document.getElementById('briefingInfo').textContent = d.dailyBriefing ? ('Briefing: ' + d.dailyBriefing.time + ' WIB') : 'Briefing: Belum disetel';
@@ -206,9 +219,11 @@ app.get('/api/stats', (_req, res) => {
     ok: true,
     status: botStatus,
     enabled: botEnabled,
-    mode: 'autonomous-ai-agent-v2',
+    mode: 'autonomous-ai-agent-v2-multikey',
+    apiKeysCount: AI_CLIENTS.length,
     model: GEMINI_MODEL,
     lastModelUsed,
+    lastKeyUsed,
     models: MODEL_PRIORITY,
     totalMessagesHandled,
     totalToolCalls,
@@ -219,7 +234,7 @@ app.get('/api/stats', (_req, res) => {
     activityLog
   });
 });
-app.listen(PORT, () => console.log(`[SERVER] Mission Control & Keep-alive aktif di port ${PORT}`));
+app.listen(PORT, () => console.log(`[SERVER] Mission Control & Keep-alive aktif di port ${PORT} (${AI_CLIENTS.length} API Key)`));
 
 function getText(m) {
   return (
@@ -358,28 +373,48 @@ const AGENT_TOOLS = [
 ];
 
 async function callModelWithFallback(contents, config) {
-  for (let i = 0; i < MODEL_PRIORITY.length; i++) {
-    const model = MODEL_PRIORITY[i];
-    const maxAttempts = i === 0 ? 2 : 1;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const res = await withTimeout(
-          ai.models.generateContent({ model, contents, config }),
-          GEMINI_TIMEOUT_MS
-        );
-        lastModelUsed = model;
-        console.log(`[GEMINI] Berhasil dengan model: ${model}`);
-        return { res, model };
-      } catch (e) {
-        console.error(`[GEMINI] ${model} (percobaan ${attempt}/${maxAttempts}) gagal:`, e?.message || e);
-        if (attempt < maxAttempts) await sleep(1000);
+  if (!AI_CLIENTS.length) return { error: 'NO_API_KEY' };
+  let sawQuotaLimit = false;
+  const now = Date.now();
+
+  for (let mIdx = 0; mIdx < MODEL_PRIORITY.length; mIdx++) {
+    const model = MODEL_PRIORITY[mIdx];
+    for (let kIdx = 0; kIdx < AI_CLIENTS.length; kIdx++) {
+      const { id: keyId, client } = AI_CLIENTS[kIdx];
+      const slot = `${keyId}:${model}`;
+      const coolUntil = quotaCooldowns.get(slot) || 0;
+      if (coolUntil > now) {
+        sawQuotaLimit = true;
+        continue;
+      }
+
+      const maxAttempts = mIdx === 0 ? 2 : 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const res = await withTimeout(
+            client.models.generateContent({ model, contents, config }),
+            GEMINI_TIMEOUT_MS
+          );
+          lastModelUsed = model;
+          lastKeyUsed = keyId;
+          console.log(`[GEMINI] Berhasil dengan ${model} (${keyId})`);
+          return { res, model, keyId };
+        } catch (e) {
+          const msg = String(e?.message || e);
+          const is429 = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+          console.error(`[GEMINI] ${model} [${keyId}] (${attempt}/${maxAttempts}) gagal:`, msg.slice(0, 220));
+          if (is429) {
+            sawQuotaLimit = true;
+            quotaCooldowns.set(slot, Date.now() + QUOTA_COOLDOWN_MS);
+            break;
+          }
+          if (attempt < maxAttempts) await sleep(1000);
+        }
       }
     }
-    if (i < MODEL_PRIORITY.length - 1) {
-      console.warn(`[GEMINI] Pindah sementara ke model cadangan: ${MODEL_PRIORITY[i + 1]}`);
-    }
   }
-  return null;
+
+  return { error: sawQuotaLimit ? 'QUOTA_EXHAUSTED' : 'ALL_FAILED' };
 }
 
 async function executeAgentTool(name, args = {}, targetJid = '') {
@@ -544,7 +579,7 @@ setInterval(async () => {
 }, 30000);
 
 async function generatePersonaReply(jid, text, mediaPart = null) {
-  if (!ai) { console.error('[GEMINI] GEMINI_API_KEY belum diisi'); return null; }
+  if (!AI_CLIENTS.length) { console.error('[GEMINI] GEMINI_API_KEY / GEMINI_API_KEYS belum diisi'); return null; }
   const prevHistory = chatHistories.get(jid) || [];
   const userParts = [];
   if (mediaPart) userParts.push(mediaPart);
@@ -572,7 +607,7 @@ async function generatePersonaReply(jid, text, mediaPart = null) {
 }
 
 async function runAgentLoop(jid, text, mediaPart = null, mode = 'general') {
-  if (!ai) return '⚠️ GEMINI_API_KEY belum diisi di Render.';
+  if (!AI_CLIENTS.length) return '⚠️ GEMINI_API_KEY / GEMINI_API_KEYS belum diisi di Render.';
   const prevHistory = agentHistories.get(jid) || [];
   const userParts = [];
   if (mediaPart) userParts.push(mediaPart);
@@ -588,7 +623,12 @@ async function runAgentLoop(jid, text, mediaPart = null, mode = 'general') {
 
   for (let step = 0; step < 6; step++) {
     const out = await callModelWithFallback(contents, config);
-    if (!out?.res) return '⚠️ Semua model Gemini sedang sibuk, coba lagi sebentar ya.';
+    if (!out?.res) {
+      if (out?.error === 'QUOTA_EXHAUSTED') {
+        return '⚠️ Kuota harian Free Tier di semua API Key & model sedang habis (429). Tambah API key dari Project baru di env GEMINI_API_KEYS Render atau tunggu reset kuota harian.';
+      }
+      return '⚠️ Semua model Gemini sedang sibuk, coba lagi sebentar ya.';
+    }
 
     const calls = out.res.functionCalls;
     if (calls && calls.length > 0) {
@@ -651,8 +691,8 @@ async function startWA() {
     if (connection === 'open') {
       botStatus = 'connected';
       botStartTimestamp = Math.floor(Date.now() / 1000);
-      console.log('[WA] Terhubung! Autonomous AI Agent v2 siap bekerja.');
-      pushActivity('SYSTEM', 'WhatsApp terhubung & Agent v2 aktif');
+      console.log(`[WA] Terhubung! Autonomous AI Agent v2 aktif (${AI_CLIENTS.length} API Key).`);
+      pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
     } else if (connection === 'close') {
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
       const reconnect = code !== DisconnectReason.loggedOut;
@@ -690,7 +730,7 @@ async function startWA() {
             await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
           } else if (lower === '/status') {
             await sock.sendMessage(jid, {
-              text: `[BOT] Status: ${botEnabled ? 'ON' : 'OFF'}\nMode: Autonomous AI Agent v2\nModel Aktif: ${lastModelUsed}\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nTool Calls: ${totalToolCalls}`
+              text: `[BOT] Status: ${botEnabled ? 'ON' : 'OFF'}\nMode: Autonomous AI Agent v2 (Multi-Key)\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed}\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nTool Calls: ${totalToolCalls}`
             });
           } else if (lower === '/help') {
             await sock.sendMessage(jid, {
