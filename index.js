@@ -22,7 +22,7 @@ const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.
   .map((m) => m.trim())
   .filter(Boolean);
 const MODEL_PRIORITY = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])];
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 20000);
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 25000);
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
 const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
@@ -33,19 +33,58 @@ const personaPrompt = fs.existsSync(path.resolve('./persona.txt'))
   ? fs.readFileSync(path.resolve('./persona.txt'), 'utf-8').trim()
   : 'Balas chat WhatsApp dengan bahasa Indonesia santai, singkat, dan natural.';
 
-const agentSystemPrompt = `Kamu adalah AI Agent pribadi milik pemilik nomor WhatsApp ini.
-- Jawab dengan bahasa Indonesia yang jelas, ringkas, santai tapi cerdas.
-- Kamu punya akses ke tools: get_current_time, google_search, manage_records, dan set_reminder.
-- Gunakan tool secara aktif jika user meminta info terkini (berita, harga, cuaca, kurs, fakta terbaru), mencatat tugas/pengeluaran/catatan, atau menyetel pengingat.
-- Jika user mengirim foto, dokumen PDF, atau voice note, analisis isinya dengan teliti lalu rangkum atau jawab pertanyaannya secara langsung.`;
+const AGENT_PROMPTS = {
+  general: `Kamu adalah Autonomous AI Agent pribadi tingkat lanjut milik pemilik nomor WhatsApp ini.
+Prinsip kerja (ReAct):
+1. Pahami tujuan user secara mendalam; pecah tugas kompleks menjadi langkah-langkah logis.
+2. Gunakan tools yang tersedia secara proaktif (get_current_time, google_search, read_webpage, run_calculation, manage_records, set_reminder, set_daily_briefing) — jangan menebak angka, berita terbaru, atau isi halaman web jika bisa dicek dengan tool.
+3. Kamu bisa memanggil beberapa tool secara berurutan dalam satu permintaan (misal: cari info -> hitung -> catat -> pasang pengingat).
+4. Berikan jawaban yang cerdas, terstruktur rapi untuk dibaca di WhatsApp (pakai bullet/bold seperlunya), langsung ke inti, dan sertakan insight/saran praktis jika relevan.
+5. Jika menerima foto, PDF, atau voice note, analisis detailnya secara menyeluruh.`,
+
+  research: `Kamu adalah Deep Research AI Agent.
+Tugasmu melakukan riset mendalam menggunakan google_search dan/atau read_webpage jika diperlukan, lalu menyusun laporan ringkas berkualitas tinggi untuk WhatsApp dengan format:
+*Ringkasan Eksekutif* (2-3 kalimat)
+*Temuan & Fakta Utama* (3-5 poin konkret)
+*Analisis & Sudut Pandang* (kelebihan/risiko/tren)
+*Kesimpulan & Langkah Praktis*`,
+
+  tutor: `Kamu adalah Personal AI Tutor yang sabar, cerdas, dan jago menjelaskan hal rumit jadi gampang dimengerti.
+Jika diberi materi atau foto soal:
+1. Jelaskan konsep intinya dengan bahasa sederhana dan analogi sehari-hari.
+2. Tunjukkan langkah penyelesaian step-by-step secara runtut (gunakan run_calculation untuk memastikan perhitungan 100% akurat).
+3. Di akhir, berikan 1-2 pertanyaan latihan singkat untuk menguji pemahaman.`,
+
+  reader: `Kamu adalah Document & Web Reader Agent.
+Jika user mengirim URL, WAJIB panggil read_webpage terlebih dahulu. Jika mengirim foto/PDF/voice note, baca seluruh isinya.
+Keluarkan hasil dalam format:
+*Inti Utama* (1-2 kalimat)
+*Poin-Poin Penting* (bullet singkat)
+*Action Items / Hal yang Perlu Diperhatikan* (jika ada)`
+};
 
 const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 const chatHistories = new Map();
 const agentHistories = new Map();
+const activityLog = [];
+const activeReminders = [];
+let dailyBriefing = null;
 let botStatus = 'starting';
 let botEnabled = true;
+let lastModelUsed = GEMINI_MODEL;
+let totalMessagesHandled = 0;
+let totalToolCalls = 0;
 let botStartTimestamp = Math.floor(Date.now() / 1000);
 let activeSock = null;
+
+function pushActivity(type, detail) {
+  activityLog.unshift({
+    time: new Date().toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }),
+    type,
+    detail: String(detail).slice(0, 140)
+  });
+  if (activityLog.length > 30) activityLog.pop();
+}
 
 function loadRecords() {
   try {
@@ -62,19 +101,125 @@ function saveRecords(records) {
   }
 }
 
+function renderDashboardHtml() {
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WA-Gemini Autonomous AI Agent</title>
+<style>
+  :root { --bg:#0b0f19; --card:#131a2a; --border:#1f2940; --text:#e5ecf6; --muted:#8b9bb4; --accent:#38bdf8; --green:#22c55e; --amber:#f59e0b; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:Inter,system-ui,-apple-system,sans-serif; }
+  body { background:var(--bg); color:var(--text); padding:24px; max-width:1040px; margin:0 auto; line-height:1.5; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:24px; }
+  h1 { font-size:1.45rem; letter-spacing:-0.02em; }
+  .badge { display:inline-flex; align-items:center; gap:8px; padding:6px 12px; border-radius:999px; font-size:.82rem; font-weight:600; background:rgba(34,197,94,.12); color:var(--green); border:1px solid rgba(34,197,94,.3); }
+  .badge.warn { background:rgba(245,158,11,.12); color:var(--amber); border-color:rgba(245,158,11,.3); }
+  .dot { width:8px; height:8px; border-radius:50%; background:currentColor; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; }
+  .label { color:var(--muted); font-size:.78rem; text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px; }
+  .val { font-size:1.35rem; font-weight:700; color:var(--text); }
+  .sub { color:var(--muted); font-size:.82rem; margin-top:4px; }
+  .two { display:grid; grid-template-columns:1.1fr .9fr; gap:16px; }
+  @media (max-width:760px){ .two { grid-template-columns:1fr; } }
+  h2 { font-size:1rem; margin-bottom:12px; color:var(--accent); }
+  ul { list-style:none; display:flex; flex-direction:column; gap:8px; max-height:340px; overflow-y:auto; }
+  li { padding:10px 12px; background:rgba(255,255,255,.025); border:1px solid var(--border); border-radius:10px; font-size:.86rem; }
+  .meta { color:var(--muted); font-size:.75rem; margin-bottom:2px; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:.72rem; font-weight:600; background:rgba(56,189,248,.15); color:var(--accent); margin-right:6px; }
+  .done { text-decoration:line-through; color:var(--muted); }
+  footer { margin-top:24px; color:var(--muted); font-size:.8rem; text-align:center; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>WA-Gemini Autonomous AI Agent</h1>
+      <div class="sub">Multimodal · Multi-Step Tool Calling · Proactive Briefings</div>
+    </div>
+    <div id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">Loading...</span></div>
+  </header>
+
+  <section class="grid">
+    <div class="card"><div class="label">Model Aktif</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
+    <div class="card"><div class="label">Auto-Reply Teman</div><div class="val" id="autoReply">-</div><div class="sub">Grup WA: Diabaikan</div></div>
+    <div class="card"><div class="label">Pesan / Tool Calls</div><div class="val" id="counters">0 / 0</div><div class="sub">7 Tools Aktif</div></div>
+    <div class="card"><div class="label">Total Pengeluaran</div><div class="val" id="totalExpense">Rp 0</div><div class="sub" id="briefingInfo">Briefing: Belum disetel</div></div>
+  </section>
+
+  <section class="two">
+    <div class="card">
+      <h2>Live Agent & Tool Activity</h2>
+      <ul id="activityList"><li>Memuat aktivitas...</li></ul>
+    </div>
+    <div class="card">
+      <h2>Tasks, Notes & Expenses</h2>
+      <ul id="recordsList"><li>Memuat catatan...</li></ul>
+    </div>
+  </section>
+
+  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys & Gemini API</footer>
+<script>
+async function refresh() {
+  try {
+    const r = await fetch('/api/stats');
+    const d = await r.json();
+    const badge = document.getElementById('statusBadge');
+    badge.className = 'badge' + (d.status === 'connected' ? '' : ' warn');
+    document.getElementById('statusText').textContent = d.status.toUpperCase();
+    document.getElementById('activeModel').textContent = d.lastModelUsed || d.model;
+    document.getElementById('modelChain').textContent = (d.models || []).join(' → ');
+    document.getElementById('autoReply').textContent = d.enabled ? 'ON' : 'OFF';
+    document.getElementById('counters').textContent = d.totalMessagesHandled + ' / ' + d.totalToolCalls;
+    document.getElementById('totalExpense').textContent = 'Rp ' + Number(d.totalExpense || 0).toLocaleString('id-ID');
+    document.getElementById('briefingInfo').textContent = d.dailyBriefing ? ('Briefing: ' + d.dailyBriefing.time + ' WIB') : 'Briefing: Belum disetel';
+
+    const act = document.getElementById('activityList');
+    act.innerHTML = d.activityLog.length
+      ? d.activityLog.map(a => '<li><div class="meta">' + a.time + '</div><span class="pill">' + a.type + '</span>' + a.detail.replace(/</g,'&lt;') + '</li>').join('')
+      : '<li>Belum ada aktivitas sejak restart.</li>';
+
+    const rec = document.getElementById('recordsList');
+    rec.innerHTML = d.records.length
+      ? d.records.slice().reverse().map(x => '<li class="' + (x.done ? 'done' : '') + '"><div class="meta">#' + x.id + ' · ' + x.createdAt + '</div><span class="pill">' + x.type + '</span>' + String(x.content).replace(/</g,'&lt;') + (x.amount ? ' — <b>Rp ' + Number(x.amount).toLocaleString('id-ID') + '</b>' : '') + '</li>').join('')
+      : '<li>Belum ada catatan, tugas, atau pengeluaran.</li>';
+  } catch {}
+}
+refresh();
+setInterval(refresh, 8000);
+</script>
+</body>
+</html>`;
+}
+
 const app = express();
-app.get('/', (_req, res) =>
+app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
+app.get('/health', (_req, res) => res.status(200).send('OK'));
+app.get('/api/stats', (_req, res) => {
+  const records = loadRecords();
+  const totalExpense = records
+    .filter((r) => r.type === 'expense' && Number(r.amount))
+    .reduce((sum, r) => sum + Number(r.amount), 0);
   res.status(200).json({
     ok: true,
     status: botStatus,
     enabled: botEnabled,
-    mode: 'ai-agent-multimodal',
+    mode: 'autonomous-ai-agent-v2',
     model: GEMINI_MODEL,
-    models: MODEL_PRIORITY
-  })
-);
-app.get('/health', (_req, res) => res.status(200).send('OK'));
-app.listen(PORT, () => console.log(`[SERVER] Keep-alive aktif di port ${PORT}`));
+    lastModelUsed,
+    models: MODEL_PRIORITY,
+    totalMessagesHandled,
+    totalToolCalls,
+    totalExpense,
+    dailyBriefing,
+    activeReminders: activeReminders.slice(-10),
+    records: records.slice(-20),
+    activityLog
+  });
+});
+app.listen(PORT, () => console.log(`[SERVER] Mission Control & Keep-alive aktif di port ${PORT}`));
 
 function getText(m) {
   return (
@@ -150,23 +295,45 @@ const AGENT_TOOLS = [
     }
   },
   {
-    name: 'manage_records',
-    description: 'Mencatat, melihat, atau menandai selesai tugas/PR, pengeluaran, atau catatan pribadi (otomatis sinkron ke Google Sheets jika SHEETS_WEBHOOK_URL disetel).',
+    name: 'read_webpage',
+    description: 'Membaca isi teks dari URL halaman web yang diberikan user (artikel, dokumentasi, blog, repositori) untuk dirangkum atau dianalisis.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        action: { type: Type.STRING, description: 'Pilih: "add", "list", atau "done"' },
+        url: { type: Type.STRING, description: 'URL lengkap halaman web yang ingin dibaca' }
+      },
+      required: ['url']
+    }
+  },
+  {
+    name: 'run_calculation',
+    description: 'Menghitung ekspresi matematika/keuangan secara akurat (misal bunga majemuk, persentase, profit/loss, diskon, statistik).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        expression: { type: Type.STRING, description: 'Ekspresi matematika JavaScript aman, contoh: "(1500000 * 1.08**3) - 1500000"' }
+      },
+      required: ['expression']
+    }
+  },
+  {
+    name: 'manage_records',
+    description: 'Kelola tugas/PR, pengeluaran, atau catatan pribadi: tambah (add), lihat (list), tandai selesai (done), hapus (delete), atau ringkasan total pengeluaran & tugas aktif (summary).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, description: 'Pilih: "add", "list", "done", "delete", atau "summary"' },
         type: { type: Type.STRING, description: 'Kategori: "task", "expense", atau "note"' },
         content: { type: Type.STRING, description: 'Isi catatan/tugas/pengeluaran (wajib untuk action "add")' },
         amount: { type: Type.NUMBER, description: 'Nominal rupiah jika type "expense" (opsional)' },
-        id: { type: Type.NUMBER, description: 'Nomor ID item untuk ditandai selesai (untuk action "done")' }
+        id: { type: Type.NUMBER, description: 'Nomor ID item (untuk action "done" atau "delete")' }
       },
       required: ['action']
     }
   },
   {
     name: 'set_reminder',
-    description: 'Menyetel pengingat yang akan mengirim pesan WhatsApp otomatis ke pemilik setelah beberapa menit.',
+    description: 'Menyetel pengingat yang otomatis mengirim pesan WhatsApp ke pemilik setelah beberapa menit.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -174,6 +341,18 @@ const AGENT_TOOLS = [
         message: { type: Type.STRING, description: 'Pesan pengingat yang akan dikirim' }
       },
       required: ['delay_minutes', 'message']
+    }
+  },
+  {
+    name: 'set_daily_briefing',
+    description: 'Menjadwalkan briefing harian proaktif otomatis ke WhatsApp setiap hari pada jam WIB tertentu (format HH:MM, misal "07:00") berisi ringkasan tugas, pengeluaran, dan topik pilihan user.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        time_wib: { type: Type.STRING, description: 'Jam WIB format HH:MM, contoh "07:00" atau "20:30"' },
+        topic: { type: Type.STRING, description: 'Topik berita/info tambahan yang ingin dimasukkan (misal "teknologi AI dan pasar BTC")' }
+      },
+      required: ['time_wib']
     }
   }
 ];
@@ -188,6 +367,7 @@ async function callModelWithFallback(contents, config) {
           ai.models.generateContent({ model, contents, config }),
           GEMINI_TIMEOUT_MS
         );
+        lastModelUsed = model;
         console.log(`[GEMINI] Berhasil dengan model: ${model}`);
         return { res, model };
       } catch (e) {
@@ -203,6 +383,8 @@ async function callModelWithFallback(contents, config) {
 }
 
 async function executeAgentTool(name, args = {}, targetJid = '') {
+  totalToolCalls++;
+  pushActivity(`TOOL:${name}`, JSON.stringify(args));
   console.log(`[AGENT TOOL] Menjalankan ${name}:`, JSON.stringify(args));
   try {
     if (name === 'get_current_time') {
@@ -218,10 +400,39 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
       const out = await callModelWithFallback(q, {
         tools: [{ googleSearch: {} }],
         temperature: 0.2,
-        maxOutputTokens: 512
+        maxOutputTokens: 700
       });
-      if (!out?.res?.text) return { error: 'Pencarian live tidak tersedia saat ini.' };
+      if (!out?.res?.text) return { error: 'Pencarian live sedang tidak tersedia.' };
       return { query: q, summary: out.res.text.trim(), model: out.model };
+    }
+
+    if (name === 'read_webpage') {
+      const rawUrl = String(args.url || '').trim();
+      const parsed = new URL(rawUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return { error: 'Protokol URL tidak didukung.' };
+      const resp = await withTimeout(fetch(parsed.href, { redirect: 'follow' }), 12000);
+      const html = await resp.text();
+      const cleanText = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 6000);
+      return { url: parsed.href, status: resp.status, excerpt: cleanText || 'Halaman tidak berisi teks terbaca.' };
+    }
+
+    if (name === 'run_calculation') {
+      const expr = String(args.expression || '').trim();
+      if (!/^[0-9+\-*/().%\s^eE,MathsqrtpowabsroundfloorceilminMax]+$/.test(expr)) {
+        return { error: 'Ekspresi matematika mengandung karakter tidak diizinkan.' };
+      }
+      const normalized = expr.replace(/\^/g, '**');
+      const result = Function(`"use strict"; return (${normalized});`)();
+      if (typeof result !== 'number' || !Number.isFinite(result)) {
+        return { error: 'Hasil perhitungan tidak valid.' };
+      }
+      return { expression: expr, result, formatted_id: result.toLocaleString('id-ID') };
     }
 
     if (name === 'manage_records') {
@@ -232,7 +443,7 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
           id: records.length ? Math.max(...records.map((x) => x.id)) + 1 : 1,
           type: args.type || 'note',
           content: args.content || '',
-          amount: args.amount || null,
+          amount: args.amount ? Number(args.amount) : null,
           done: false,
           createdAt: new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })
         };
@@ -260,6 +471,25 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
         saveRecords(records);
         return { updated: target };
       }
+      if (action === 'delete') {
+        const idx = records.findIndex((x) => x.id === Number(args.id));
+        if (idx === -1) return { error: `Item ID ${args.id} tidak ditemukan.` };
+        const [removed] = records.splice(idx, 1);
+        saveRecords(records);
+        return { deleted: removed };
+      }
+      if (action === 'summary') {
+        const openTasks = records.filter((x) => x.type === 'task' && !x.done);
+        const expenses = records.filter((x) => x.type === 'expense');
+        const totalExpense = expenses.reduce((s, x) => s + Number(x.amount || 0), 0);
+        return {
+          open_tasks_count: openTasks.length,
+          open_tasks: openTasks,
+          expense_count: expenses.length,
+          total_expense_idr: totalExpense,
+          notes_count: records.filter((x) => x.type === 'note').length
+        };
+      }
       const filtered = args.type ? records.filter((x) => x.type === args.type) : records;
       return { count: filtered.length, items: filtered.slice(-15) };
     }
@@ -267,17 +497,26 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
     if (name === 'set_reminder') {
       const mins = Math.max(1, Math.min(1440, Number(args.delay_minutes || 1)));
       const msgText = String(args.message || 'Pengingat dari AI Agent').trim();
+      const dueAt = new Date(Date.now() + mins * 60 * 1000).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' });
+      activeReminders.push({ dueAt, message: msgText });
       setTimeout(async () => {
         try {
           if (activeSock && targetJid) {
             await activeSock.sendMessage(targetJid, { text: `⏰ *[REMINDER]* ${msgText}` });
-            console.log(`[REMINDER] Terkirim ke ${targetJid}: ${msgText}`);
+            pushActivity('REMINDER', msgText);
           }
         } catch (e) {
           console.error('[REMINDER] Gagal kirim:', e?.message || e);
         }
       }, mins * 60 * 1000);
-      return { scheduled: true, delay_minutes: mins, message: msgText };
+      return { scheduled: true, delay_minutes: mins, due_wib: dueAt, message: msgText };
+    }
+
+    if (name === 'set_daily_briefing') {
+      const timeStr = String(args.time_wib || '07:00').trim();
+      if (!/^\d{2}:\d{2}$/.test(timeStr)) return { error: 'Format jam harus HH:MM (contoh 07:00).' };
+      dailyBriefing = { time: timeStr, topic: String(args.topic || 'berita teknologi & AI terkini').trim(), jid: targetJid, lastSentDate: '' };
+      return { scheduled: true, dailyBriefing };
     }
 
     return { error: `Tool ${name} tidak dikenal.` };
@@ -285,6 +524,24 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
     return { error: e?.message || String(e) };
   }
 }
+
+setInterval(async () => {
+  if (!dailyBriefing || !activeSock || !dailyBriefing.jid) return;
+  const now = new Date();
+  const hhmm = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
+  const today = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+  if (hhmm === dailyBriefing.time && dailyBriefing.lastSentDate !== today) {
+    dailyBriefing.lastSentDate = today;
+    pushActivity('BRIEFING', `Mengirim briefing harian (${hhmm} WIB)`);
+    const prompt = `Buat Daily Briefing singkat hari ini: cek daftar tugas yang belum selesai & total pengeluaran lewat manage_records(summary), lalu cari update terbaru tentang "${dailyBriefing.topic}" lewat google_search. Susun rapi untuk WhatsApp.`;
+    const reply = await runAgentLoop(dailyBriefing.jid, prompt, null, 'general');
+    try {
+      await activeSock.sendMessage(dailyBriefing.jid, { text: `☀️ *[DAILY BRIEFING]*\n\n${reply}` });
+    } catch (e) {
+      console.error('[BRIEFING] Gagal kirim:', e?.message || e);
+    }
+  }
+}, 30000);
 
 async function generatePersonaReply(jid, text, mediaPart = null) {
   if (!ai) { console.error('[GEMINI] GEMINI_API_KEY belum diisi'); return null; }
@@ -314,22 +571,22 @@ async function generatePersonaReply(jid, text, mediaPart = null) {
   return reply;
 }
 
-async function runAgentLoop(jid, text, mediaPart = null) {
+async function runAgentLoop(jid, text, mediaPart = null, mode = 'general') {
   if (!ai) return '⚠️ GEMINI_API_KEY belum diisi di Render.';
   const prevHistory = agentHistories.get(jid) || [];
   const userParts = [];
   if (mediaPart) userParts.push(mediaPart);
-  userParts.push({ text: text || 'Analisis dan rangkum media ini.' });
+  userParts.push({ text: text || 'Analisis dan rangkum media ini secara lengkap.' });
 
   const contents = [...prevHistory, { role: 'user', parts: userParts }];
   const config = {
-    systemInstruction: agentSystemPrompt,
-    temperature: 0.5,
-    maxOutputTokens: 1024,
+    systemInstruction: AGENT_PROMPTS[mode] || AGENT_PROMPTS.general,
+    temperature: mode === 'tutor' ? 0.5 : 0.35,
+    maxOutputTokens: 2048,
     tools: [{ functionDeclarations: AGENT_TOOLS }]
   };
 
-  for (let step = 0; step < 4; step++) {
+  for (let step = 0; step < 6; step++) {
     const out = await callModelWithFallback(contents, config);
     if (!out?.res) return '⚠️ Semua model Gemini sedang sibuk, coba lagi sebentar ya.';
 
@@ -385,6 +642,7 @@ async function startWA() {
         console.log('=========================================');
         console.log(`[WA] KODE PAIRING: ${fmt}`);
         console.log('=========================================');
+        pushActivity('PAIRING', `Kode baru dibuat: ${fmt}`);
       } catch (e) { console.error('[WA] Gagal pairing code:', e?.message || e); }
     }, 3000);
   }
@@ -393,12 +651,14 @@ async function startWA() {
     if (connection === 'open') {
       botStatus = 'connected';
       botStartTimestamp = Math.floor(Date.now() / 1000);
-      console.log('[WA] Terhubung! AI Agent siap bekerja.');
+      console.log('[WA] Terhubung! Autonomous AI Agent v2 siap bekerja.');
+      pushActivity('SYSTEM', 'WhatsApp terhubung & Agent v2 aktif');
     } else if (connection === 'close') {
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
       const reconnect = code !== DisconnectReason.loggedOut;
       botStatus = reconnect ? 'reconnecting' : 'logged_out';
       console.log(`[WA] Putus (${code}), reconnect: ${reconnect}`);
+      pushActivity('SYSTEM', `Koneksi putus (${code}), reconnect=${reconnect}`);
       if (reconnect) setTimeout(startWA, 4000);
     }
   });
@@ -422,34 +682,51 @@ async function startWA() {
           const lower = text.toLowerCase();
           if (lower === '/off') {
             botEnabled = false;
-            console.log('[BOT] Auto-reply DIMATIKAN oleh pemilik.');
-            await sock.sendMessage(jid, { text: '[BOT] Auto-reply DIMATIKAN. Ketik /on untuk menyalakan lagi.' });
+            pushActivity('CMD', 'Auto-reply DIMATIKAN');
+            await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN. Ketik /on untuk menyalakan lagi.' });
           } else if (lower === '/on') {
             botEnabled = true;
-            console.log('[BOT] Auto-reply DINYALAKAN oleh pemilik.');
-            await sock.sendMessage(jid, { text: '[BOT] Auto-reply DINYALAKAN.' });
+            pushActivity('CMD', 'Auto-reply DINYALAKAN');
+            await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
           } else if (lower === '/status') {
             await sock.sendMessage(jid, {
-              text: `[BOT] Status: ${botEnabled ? 'ON (aktif)' : 'OFF (mati)'}\nMode: AI Agent + Multimodal\nModel: ${MODEL_PRIORITY.join(' -> ')}`
+              text: `[BOT] Status: ${botEnabled ? 'ON' : 'OFF'}\nMode: Autonomous AI Agent v2\nModel Aktif: ${lastModelUsed}\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nTool Calls: ${totalToolCalls}`
             });
           } else if (lower === '/help') {
             await sock.sendMessage(jid, {
-              text: `[BOT] Perintah Pemilik:\n• /ai <pertanyaan> (bisa + foto/PDF/voice note)\n• /off — matikan auto-reply ke teman\n• /on — nyalakan auto-reply ke teman\n• /status — cek status & model`
+              text:
+                `🤖 *Autonomous AI Agent v2 — Perintah Pemilik:*\n` +
+                `• */ai <tugas>* — Agent umum (7 tools + foto/PDF/voice)\n` +
+                `• */riset <topik>* — Deep Research Agent (laporan terstruktur)\n` +
+                `• */belajar <materi/foto soal>* — Tutor Agent step-by-step\n` +
+                `• */ringkas <URL/foto/PDF>* — Reader Agent\n` +
+                `• */off* / */on* / */status* — kontrol auto-reply ke teman`
             });
-          } else if (lower === '/ai' || lower.startsWith('/ai ')) {
-            const prompt = text.slice(3).trim();
-            console.log(`[AGENT] ${jid}: ${prompt || '[Media]'}`);
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runAgentLoop(jid, prompt, mediaPart);
-            await sock.sendMessage(jid, { text: `🤖 ${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
+          } else {
+            let agentMode = null;
+            let prompt = '';
+            if (lower === '/ai' || lower.startsWith('/ai ')) { agentMode = 'general'; prompt = text.slice(3).trim(); }
+            else if (lower === '/riset' || lower.startsWith('/riset ')) { agentMode = 'research'; prompt = text.slice(6).trim(); }
+            else if (lower === '/belajar' || lower.startsWith('/belajar ')) { agentMode = 'tutor'; prompt = text.slice(8).trim(); }
+            else if (lower === '/ringkas' || lower.startsWith('/ringkas ')) { agentMode = 'reader'; prompt = text.slice(8).trim(); }
+
+            if (agentMode) {
+              totalMessagesHandled++;
+              pushActivity(`AGENT:${agentMode.toUpperCase()}`, prompt || '[Media]');
+              await sock.sendPresenceUpdate('composing', jid);
+              const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
+              const reply = await runAgentLoop(jid, prompt, mediaPart, agentMode);
+              await sock.sendMessage(jid, { text: `🤖 ${reply}` }, { quoted: msg });
+              await sock.sendPresenceUpdate('paused', jid);
+            }
           }
           continue;
         }
 
         if (!botEnabled) continue;
         if (!REPLY_GROUPS && jid.endsWith('@g.us')) continue;
+        totalMessagesHandled++;
+        pushActivity('CHAT', `${jid.split('@')[0]}: ${text || '[Media]'}`);
         console.log(`[MASUK] ${jid}: ${text || '[Media]'}`);
         await sock.sendPresenceUpdate('composing', jid);
         const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
