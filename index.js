@@ -10,7 +10,12 @@ import { GoogleGenAI } from '@google/genai';
 
 const PORT = Number(process.env.PORT || 3000);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
+const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-2.5-flash,gemini-2.5-flash-lite')
+  .split(',')
+  .map((m) => m.trim())
+  .filter(Boolean);
+const MODEL_PRIORITY = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])];
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
 
@@ -24,7 +29,7 @@ let botStatus = 'starting';
 let botStartTimestamp = Math.floor(Date.now() / 1000);
 
 const app = express();
-app.get('/', (_req, res) => res.status(200).json({ ok: true, status: botStatus, model: GEMINI_MODEL }));
+app.get('/', (_req, res) => res.status(200).json({ ok: true, status: botStatus, model: GEMINI_MODEL, models: MODEL_PRIORITY }));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
 app.listen(PORT, () => console.log(`[SERVER] Keep-alive aktif di port ${PORT}`));
 
@@ -32,27 +37,41 @@ function getText(m) {
   return m?.conversation || m?.extendedTextMessage?.text || m?.imageMessage?.caption || m?.videoMessage?.caption || '';
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function generateReply(jid, text) {
   if (!ai) { console.error('[GEMINI] GEMINI_API_KEY belum diisi'); return null; }
-  const history = chatHistories.get(jid) || [];
-  history.push({ role: 'user', parts: [{ text }] });
-  while (history.length > 10) history.shift();
-  try {
-    const res = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: history,
-      config: { systemInstruction: personaPrompt, temperature: 0.75, maxOutputTokens: 200 }
-    });
-    const reply = (res.text || '').trim();
-    if (!reply) return null;
-    history.push({ role: 'model', parts: [{ text: reply }] });
-    while (history.length > 10) history.shift();
-    chatHistories.set(jid, history);
-    return reply;
-  } catch (e) {
-    console.error('[GEMINI] Error:', e?.message || e);
-    return null;
+  const prevHistory = chatHistories.get(jid) || [];
+  const nextHistory = [...prevHistory, { role: 'user', parts: [{ text }] }];
+  while (nextHistory.length > 10) nextHistory.shift();
+
+  for (let i = 0; i < MODEL_PRIORITY.length; i++) {
+    const model = MODEL_PRIORITY[i];
+    const maxAttempts = i === 0 ? 3 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: nextHistory,
+          config: { systemInstruction: personaPrompt, temperature: 0.75, maxOutputTokens: 200 }
+        });
+        const reply = (res.text || '').trim();
+        if (!reply) throw new Error('Respons kosong dari model');
+        nextHistory.push({ role: 'model', parts: [{ text: reply }] });
+        while (nextHistory.length > 10) nextHistory.shift();
+        chatHistories.set(jid, nextHistory);
+        console.log(`[GEMINI] Berhasil dengan model: ${model}`);
+        return reply;
+      } catch (e) {
+        console.error(`[GEMINI] ${model} (percobaan ${attempt}/${maxAttempts}) gagal:`, e?.message || e);
+        if (attempt < maxAttempts) await sleep(1500 * attempt);
+      }
+    }
+    if (i < MODEL_PRIORITY.length - 1) {
+      console.warn(`[GEMINI] Pindah sementara ke model cadangan: ${MODEL_PRIORITY[i + 1]}`);
+    }
   }
+  return null;
 }
 
 async function startWA() {
