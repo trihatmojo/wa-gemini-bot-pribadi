@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.local
+auth_info/
+agent_data.json
+*.log
+.DS_Store
