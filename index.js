@@ -11,11 +11,12 @@ import { GoogleGenAI } from '@google/genai';
 const PORT = Number(process.env.PORT || 3000);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
-const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-2.5-flash,gemini-2.5-flash-lite')
+const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.8-flash,gemini-3.6-flash')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
 const MODEL_PRIORITY = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS])];
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 12000);
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
 
@@ -39,6 +40,14 @@ function getText(m) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timeout setelah ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 async function generateReply(jid, text) {
   if (!ai) { console.error('[GEMINI] GEMINI_API_KEY belum diisi'); return null; }
   const prevHistory = chatHistories.get(jid) || [];
@@ -47,14 +56,17 @@ async function generateReply(jid, text) {
 
   for (let i = 0; i < MODEL_PRIORITY.length; i++) {
     const model = MODEL_PRIORITY[i];
-    const maxAttempts = i === 0 ? 3 : 2;
+    const maxAttempts = i === 0 ? 2 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        const res = await ai.models.generateContent({
+        const res = await withTimeout(
+          ai.models.generateContent({
           model,
           contents: nextHistory,
-          config: { systemInstruction: personaPrompt, temperature: 0.75, maxOutputTokens: 200 }
-        });
+          config: { systemInstruction: personaPrompt, temperature: 0.75, maxOutputTokens: 512 }
+        }),
+          GEMINI_TIMEOUT_MS
+        );
         const reply = (res.text || '').trim();
         if (!reply) throw new Error('Respons kosong dari model');
         nextHistory.push({ role: 'model', parts: [{ text: reply }] });
@@ -64,7 +76,7 @@ async function generateReply(jid, text) {
         return reply;
       } catch (e) {
         console.error(`[GEMINI] ${model} (percobaan ${attempt}/${maxAttempts}) gagal:`, e?.message || e);
-        if (attempt < maxAttempts) await sleep(1500 * attempt);
+        if (attempt < maxAttempts) await sleep(1000);
       }
     }
     if (i < MODEL_PRIORITY.length - 1) {
