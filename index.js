@@ -1,3 +1,5 @@
+process.on('unhandledRejection', (err) => console.error('[WARN]', err?.message || err));
+process.on('uncaughtException', (err) => console.error('[WARN]', err?.message || err));
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
