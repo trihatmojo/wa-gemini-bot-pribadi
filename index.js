@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import pino from 'pino';
+import sharp from 'sharp';
+import QRCode from 'qrcode';
 import { Boom } from '@hapi/boom';
 import makeWASocket, {
   Browsers,
@@ -31,7 +33,6 @@ const ENV_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || '')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
-// Selalu prioritaskan gemini-4-neon di urutan #1 untuk kecerdasan frontier
 const MODEL_PRIORITY = [
   ...new Set([
     'gemini-4-neon',
@@ -50,71 +51,64 @@ const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const DATA_FILE = path.resolve('./agent_data.json');
 const MEMORY_FILE = path.resolve('./agent_memory.json');
+const FILES_DIR = path.resolve('./bot_files');
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+
+if (!fs.existsSync(FILES_DIR)) fs.mkdirSync(FILES_DIR, { recursive: true });
 
 const personaPrompt = fs.existsSync(path.resolve('./persona.txt'))
   ? fs.readFileSync(path.resolve('./persona.txt'), 'utf-8').trim()
   : 'Balas chat WhatsApp dengan bahasa Indonesia santai, singkat, dan natural.';
 
 const SWARM_PROMPTS = {
-  planner: `Kamu adalah Lead Orchestrator & Planner Agent (arsitektur Neon Multi-Agent Swarm).
-Analisis tugas user dan pecah menjadi rencana kerja multi-agent JSON murni TANPA markdown:
+  planner: `Kamu adalah Lead Orchestrator & Planner Agent (Neon Multi-Agent Swarm v5).
+Analisis tugas user dan pecah menjadi rencana kerja JSON murni TANPA markdown:
 {
   "complexity": "low|medium|high",
   "need_research": true/false,
   "need_analysis": true/false,
   "need_critic": true/false,
   "research_brief": "instruksi spesifik untuk Researcher Agent",
-  "analysis_brief": "instruksi spesifik untuk Quant/Analyst/Coder Agent",
+  "analysis_brief": "instruksi spesifik untuk Quant/Analyst/Builder Agent",
   "success_criteria": "kriteria jawaban sempurna"
 }
 Aturan:
-- Aktifkan need_research=true jika butuh info terbaru, fakta eksternal, harga, berita, atau membaca URL.
-- Aktifkan need_analysis=true hampir selalu untuk penalaran mendalam, struktur strategi, hitungan, kode, atau eksekusi tools (catatan/pengeluaran/reminder).
-- Aktifkan need_critic=true untuk tugas medium/high agar Red-Team Critic memverifikasi akurasi & logika.`,
+- Jika user minta buat file (.txt, .md, .html, .js, .py, .csv, .json), edit file, buat stiker, buat QR, pasang reminder, atau catat pengeluaran: set need_analysis=true, need_research=false (kecuali butuh riset data dulu), need_critic=false agar cepat & langsung tereksekusi!
+- Jika pertanyaan kompleks/strategis/riset/analisis: aktifkan need_research=true, need_analysis=true, need_critic=true.`,
 
   researcher: `Kamu adalah Deep Researcher Agent (Spoke #1 di Neon Multi-Agent Swarm).
-Tugasmu mengumpulkan fakta terbaru, data akurat, dan membaca halaman web secara menyeluruh memakai tools (google_search, read_webpage, get_current_time, recall_memory).
-Aturan ketat:
-- Jangan mengarang angka, tanggal, atau berita. Jika butuh fakta terkini, WAJIB panggil google_search.
-- Sajikan temuan padat, faktual, lengkap dengan angka/tanggal spesifik dan poin kunci.`,
+Tugasmu mengumpulkan fakta terbaru, data akurat, dan membaca halaman web memakai tools (google_search, read_webpage, get_current_time, recall_memory).
+Jangan mengarang angka/tanggal/berita. Sajikan temuan padat, faktual, dan terverifikasi.`,
 
-  analyst: `Kamu adalah Quant, Strategist, Coder & Operations Agent (Spoke #2 di Neon Multi-Agent Swarm).
-Tugasmu melakukan penalaran tingkat tinggi (first-principles thinking), perhitungan presisi (WAJIB pakai run_calculation untuk matematika/keuangan), menyusun kode/strategi, dan mengelola memori/tugas/pengeluaran/pengingat (manage_records, save_memory, recall_memory, set_reminder, set_daily_briefing).
-Aturan ketat:
-- Uraikan trade-off, risiko, probabilitas, atau langkah teknis paling tajam.
-- Jangan beri saran normatif/klise; berikan opsi konkret berbasis data.`,
+  analyst: `Kamu adalah Quant, Coder, File-Builder & Operations Agent (Spoke #2 di Neon Multi-Agent Swarm).
+Kamu punya kekuatan eksekusi nyata lewat tools:
+- create_file / edit_file / read_file / list_files (setiap file yang dibuat/diedit OTOMATIS dikirim ke WhatsApp user!)
+- make_text_sticker (bikin stiker brat / quote / neon lalu OTOMATIS dikirim ke WhatsApp user!)
+- make_qr_code (bikin QR Code lalu OTOMATIS dikirim ke WhatsApp user!)
+- run_calculation, manage_records, save_memory, recall_memory, set_reminder, set_daily_briefing.
+Jika user meminta membuat atau mengedit file (misal .txt, .md, .csv, .html, .py, .js), WAJIB panggil create_file atau edit_file secara langsung—jangan hanya menuliskan teks di chat!`,
 
-  critic: `Kamu adalah Red-Team Critic & Fact-Checker Agent (Spoke #3 di Neon Multi-Agent Swarm — standar penalaran XHIGH).
-Kamu mengaudit draf dari Researcher Agent & Analyst Agent sebelum dikirim ke user.
-Tugasmu:
-1. Cek konsistensi logika, angka, dan asumsi tersembunyi.
-2. Tandai klaim yang belum terverifikasi, terlalu klise, atau meleset dari permintaan user.
-3. Berikan daftar perbaikan singkat dan tegas agar Synthesizer menghasilkan jawaban setara model frontier Gemini 4 Neon.`,
+  critic: `Kamu adalah Red-Team Critic & Fact-Checker Agent (Spoke #3 — standar penalaran XHIGH).
+Audit hasil Researcher & Analyst:
+1. Cek konsistensi logika, angka, dan asumsi.
+2. Tandai klaim lemah, klise, atau yang meleset dari permintaan user.
+3. Berikan poin perbaikan singkat dan tajam.`,
 
-  synthesizer: `Kamu adalah Executive Synthesizer Agent (Lead Output — standar kecerdasan Gemini 4 Neon).
-Kamu menerima permintaan asli user, laporan Researcher & Analyst, serta audit Red-Team Critic.
-Tugasmu menyusun jawaban final kelas frontier untuk WhatsApp:
-1. Langsung ke inti, tajam, jernih, tanpa basa-basi pembuka/penutup klise.
-2. Terapkan seluruh koreksi dari Red-Team Critic; buang info lemah/mengulang.
-3. Format rapi untuk layar HP WhatsApp (gunakan *bold* dan bullet seperlunya, padat berisi).
-4. Akhiri dengan 1 rekomendasi konkret atau langkah aksi bernilai tinggi (jika relevan).`,
+  synthesizer: `Kamu adalah Executive Synthesizer Agent (standar kecerdasan Gemini 4 Neon).
+Gabungkan laporan sub-agents + audit Critic menjadi jawaban WhatsApp kelas frontier:
+- Langsung ke inti, tajam, jernih, tanpa basa-basi klise.
+- Format rapi untuk HP (pakai *bold* dan bullet seperlunya).
+- Jika sub-agent sudah mengirim file/stiker/QR ke WhatsApp, konfirmasikan dengan ringkas.`,
 
   tutor_synthesizer: `Kamu adalah Master AI Tutor Synthesizer (standar Gemini 4 Neon).
-Gabungkan analisis & verifikasi Critic menjadi penjelasan super jernih:
-1. Analogi intuitif singkat.
-2. Langkah penyelesaian step-by-step yang terverifikasi.
-3. Tutup dengan 2 soal latihan singkat untuk menguji pemahaman.`,
+Susun penjelasan super jernih: 1) Analogi singkat, 2) Langkah step-by-step terverifikasi, 3) 2 soal latihan singkat.`,
 
   reader_synthesizer: `Kamu adalah Document & Web Intelligence Synthesizer (standar Gemini 4 Neon).
-Gabungkan ekstraksi Researcher, analisis Analyst, dan audit Critic menjadi ringkasan tajam untuk WhatsApp:
-- *Inti Utama*
-- *Poin Kunci & Data Penting*
-- *Action Items / Keputusan*`,
+Keluarkan ringkasan tajam untuk WhatsApp: *Inti Utama*, *Poin Kunci & Data*, dan *Action Items*.`,
 
   persona_agent: `${personaPrompt}
 
-Tambahan kemampuan Agentic (HANYA dipakai jika pesan teman memang butuh fakta/jam/hitungan):
+Tambahan kemampuan Agentic (HANYA dipakai jika pesan teman butuh fakta/jam/hitungan):
 - Kamu punya akses tools (get_current_time, google_search, run_calculation) untuk menjawab pertanyaan faktual umum dengan cerdas & akurat.
 - TETAP patuhi aturan persona: santai, singkat seperti manusia, dan JANGAN PERNAH mengarang fakta pribadi (PR/tugas, lokasi, janji ketemu, uang, OTP).`
 };
@@ -165,13 +159,116 @@ const saveRecords = (records) => saveJsonFile(DATA_FILE, records);
 const loadMemories = () => loadJsonFile(MEMORY_FILE, []);
 const saveMemories = (mems) => saveJsonFile(MEMORY_FILE, mems);
 
+function sanitizeFilename(name) {
+  const base = path.basename(String(name || 'catatan.txt')).replace(/[^a-zA-Z0-9._-]/g, '_');
+  return base.includes('.') ? base : `${base}.txt`;
+}
+
+function getMimeType(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  const map = {
+    '.txt': 'text/plain',
+    '.md': 'text/markdown',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+    '.html': 'text/html',
+    '.css': 'text/css',
+    '.js': 'application/javascript',
+    '.py': 'text/x-python',
+    '.xml': 'application/xml'
+  };
+  return map[ext] || 'text/plain';
+}
+
+function escapeXml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function wrapTextLines(text, maxChars = 16, maxLines = 7) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = '';
+  for (const w of words) {
+    if ((current + ' ' + w).trim().length <= maxChars) {
+      current = (current + ' ' + w).trim();
+    } else {
+      if (current) lines.push(current);
+      current = w.slice(0, maxChars);
+    }
+    if (lines.length >= maxLines) break;
+  }
+  if (current && lines.length < maxLines) lines.push(current);
+  return lines.length ? lines : ['...'];
+}
+
+async function imageBufferToStickerWebp(buffer) {
+  return sharp(buffer)
+    .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .webp({ quality: 82 })
+    .toBuffer();
+}
+
+async function makeStyledTextSticker(text, style = 'brat', senderName = 'User') {
+  const clean = String(text || 'Halo').trim().slice(0, 140);
+  let svg = '';
+
+  if (style === 'quote') {
+    const lines = wrapTextLines(clean, 22, 6);
+    const lineHeight = 36;
+    const boxHeight = Math.max(170, 95 + lines.length * lineHeight);
+    const boxY = Math.floor((512 - boxHeight) / 2);
+    const textSvg = lines
+      .map((l, i) => `<text x="72" y="${boxY + 95 + i * lineHeight}" fill="#f8fafc" font-size="28" font-family="DejaVu Sans, Arial, sans-serif">${escapeXml(l)}</text>`)
+      .join('');
+    svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+      <rect width="512" height="512" fill="rgba(0,0,0,0)"/>
+      <rect x="40" y="${boxY}" width="432" height="${boxHeight}" rx="28" fill="#1e293b" stroke="#38bdf8" stroke-width="4"/>
+      <text x="72" y="${boxY + 48}" fill="#38bdf8" font-size="24" font-weight="bold" font-family="DejaVu Sans, Arial, sans-serif">${escapeXml(senderName.slice(0, 22))}</text>
+      ${textSvg}
+    </svg>`;
+  } else if (style === 'neon') {
+    const lines = wrapTextLines(clean, 14, 6);
+    const fontSize = lines.length <= 2 ? 64 : lines.length <= 4 ? 50 : 40;
+    const lineHeight = Math.round(fontSize * 1.2);
+    const startY = Math.floor(256 - ((lines.length - 1) * lineHeight) / 2 + fontSize * 0.32);
+    const textSvg = lines
+      .map((l, i) => `<text x="256" y="${startY + i * lineHeight}" text-anchor="middle" fill="#38bdf8" font-size="${fontSize}" font-weight="bold" font-family="DejaVu Sans, Arial, sans-serif">${escapeXml(l)}</text>`)
+      .join('');
+    svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+      <rect x="16" y="16" width="480" height="480" rx="48" fill="#0b1120" stroke="#a855f7" stroke-width="10"/>
+      ${textSvg}
+    </svg>`;
+  } else {
+    const lines = wrapTextLines(clean.toLowerCase(), 13, 7);
+    const fontSize = lines.length <= 2 ? 78 : lines.length <= 4 ? 62 : 48;
+    const lineHeight = Math.round(fontSize * 1.15);
+    const startY = Math.floor(256 - ((lines.length - 1) * lineHeight) / 2 + fontSize * 0.32);
+    const textSvg = lines
+      .map((l, i) => `<text x="256" y="${startY + i * lineHeight}" text-anchor="middle" fill="#09090b" font-size="${fontSize}" font-weight="600" font-family="DejaVu Sans, Arial, sans-serif">${escapeXml(l)}</text>`)
+      .join('');
+    svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+      <rect width="512" height="512" rx="28" fill="#ffffff"/>
+      ${textSvg}
+    </svg>`;
+  }
+
+  let pipeline = sharp(Buffer.from(svg)).resize(512, 512);
+  if (style === 'brat') pipeline = pipeline.blur(0.7);
+  return pipeline.webp({ quality: 85 }).toBuffer();
+}
+
 function renderDashboardHtml() {
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>WA-Gemini Neon Multi-Agent Swarm v4</title>
+<title>WA-Gemini Neon Swarm &amp; Viral Bot v5</title>
 <style>
   :root { --bg:#080c14; --card:#111827; --border:#1f2a44; --text:#eaf1fb; --muted:#8ea0bc; --accent:#38bdf8; --purple:#a855f7; --green:#22c55e; --amber:#f59e0b; }
   * { box-sizing:border-box; margin:0; padding:0; font-family:Inter,system-ui,-apple-system,sans-serif; }
@@ -200,8 +297,8 @@ function renderDashboardHtml() {
 <body>
   <header>
     <div>
-      <h1>WA-Gemini Neon Multi-Agent Swarm v4</h1>
-      <div class="sub">5 Autonomous Agents: Planner · Researcher · Quant/Analyst · Red-Team Critic · Executive Synthesizer</div>
+      <h1>WA-Gemini Neon Swarm &amp; Viral Bot v5</h1>
+      <div class="sub">5 Autonomous Agents · File Studio (.txt/edit) · Sticker/Brat/QC/QR · XHIGH Reasoning</div>
     </div>
     <div id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">Loading...</span></div>
   </header>
@@ -209,13 +306,13 @@ function renderDashboardHtml() {
   <section class="grid">
     <div class="card"><div class="label">Model / Thinking / Key</div><div class="val" id="activeModel">-</div><div class="sub" id="modelChain">-</div></div>
     <div class="card"><div class="label">Auto-Reply / Keys</div><div class="val" id="autoReply">-</div><div class="sub" id="keyCount">API Keys: 0</div></div>
-    <div class="card"><div class="label">Swarm Runs / Tools</div><div class="val" id="counters">0 / 0</div><div class="sub">5 Agents · 9 Tools · XHIGH Reasoning</div></div>
-    <div class="card"><div class="label">Total Pengeluaran</div><div class="val" id="totalExpense">Rp 0</div><div class="sub" id="briefingInfo">Briefing: Belum disetel</div></div>
+    <div class="card"><div class="label">Swarm Runs / Tools</div><div class="val" id="counters">0 / 0</div><div class="sub">5 Agents · 15 Tools · File &amp; Sticker Engine</div></div>
+    <div class="card"><div class="label">Files / Pengeluaran</div><div class="val" id="totalExpense">Rp 0</div><div class="sub" id="filesInfo">Files: 0</div></div>
   </section>
 
   <section class="two">
     <div class="card">
-      <h2>Live Multi-Agent Swarm Telemetry</h2>
+      <h2>Live Multi-Agent &amp; Bot Telemetry</h2>
       <ul id="activityList"><li>Memuat aktivitas...</li></ul>
     </div>
     <div class="card">
@@ -224,7 +321,7 @@ function renderDashboardHtml() {
     </div>
   </section>
 
-  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys &amp; Gemini 4 Neon Multi-Agent Swarm</footer>
+  <footer>Auto-refresh setiap 8 detik · Powered by Node.js, Baileys, Sharp &amp; Gemini 4 Neon Swarm</footer>
 <script>
 async function refresh() {
   try {
@@ -239,7 +336,7 @@ async function refresh() {
     document.getElementById('keyCount').textContent = 'API Keys: ' + (d.apiKeysCount || 0) + ' · Memori: ' + (d.memoriesCount || 0);
     document.getElementById('counters').textContent = d.totalMultiAgentRuns + ' / ' + d.totalToolCalls;
     document.getElementById('totalExpense').textContent = 'Rp ' + Number(d.totalExpense || 0).toLocaleString('id-ID');
-    document.getElementById('briefingInfo').textContent = d.dailyBriefing ? ('Briefing: ' + d.dailyBriefing.time + ' WIB') : 'Briefing: Belum disetel';
+    document.getElementById('filesInfo').textContent = 'File tersimpan: ' + (d.filesCount || 0);
 
     const act = document.getElementById('activityList');
     act.innerHTML = d.activityLog.length
@@ -265,6 +362,7 @@ app.get('/health', (_req, res) => res.status(200).send('OK'));
 app.get('/api/stats', (_req, res) => {
   const records = loadRecords();
   const memories = loadMemories();
+  const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
   const totalExpense = records
     .filter((r) => r.type === 'expense' && Number(r.amount))
     .reduce((sum, r) => sum + Number(r.amount), 0);
@@ -272,7 +370,7 @@ app.get('/api/stats', (_req, res) => {
     ok: true,
     status: botStatus,
     enabled: botEnabled,
-    mode: 'neon-multi-agent-swarm-v4',
+    mode: 'neon-swarm-viral-v5',
     apiKeysCount: AI_CLIENTS.length,
     model: GEMINI_MODEL,
     lastModelUsed,
@@ -284,13 +382,15 @@ app.get('/api/stats', (_req, res) => {
     totalMultiAgentRuns,
     totalExpense,
     memoriesCount: memories.length,
+    filesCount: files.length,
+    files: files.slice(-20),
     dailyBriefing,
     activeReminders: activeReminders.slice(-10),
     records: records.slice(-20),
     activityLog
   });
 });
-app.listen(PORT, () => console.log(`[SERVER] Neon Multi-Agent Swarm v4 aktif di port ${PORT} (${AI_CLIENTS.length} API Key, prioritas: ${MODEL_PRIORITY.join(' -> ')})`));
+app.listen(PORT, () => console.log(`[SERVER] Neon Swarm & Viral Bot v5 aktif di port ${PORT} (${AI_CLIENTS.length} API Key)`));
 
 function getText(m) {
   return (
@@ -301,6 +401,19 @@ function getText(m) {
     m?.documentMessage?.caption ||
     ''
   );
+}
+
+function getQuotedMessage(msg) {
+  const ctx = msg.message?.extendedTextMessage?.contextInfo;
+  if (!ctx?.quotedMessage) return null;
+  return {
+    key: {
+      remoteJid: msg.key.remoteJid,
+      id: ctx.stanzaId,
+      participant: ctx.participant
+    },
+    message: ctx.quotedMessage
+  };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -317,6 +430,7 @@ async function extractMediaPart(msg) {
   const m = msg.message || {};
   let mimeType = null;
   let fileLength = 0;
+  let docName = '';
 
   if (m.imageMessage) {
     mimeType = m.imageMessage.mimetype || 'image/jpeg';
@@ -326,7 +440,8 @@ async function extractMediaPart(msg) {
     fileLength = Number(m.audioMessage.fileLength || 0);
   } else if (m.documentMessage) {
     const docMime = (m.documentMessage.mimetype || '').split(';')[0].trim();
-    if (docMime === 'application/pdf' || docMime.startsWith('text/')) {
+    docName = m.documentMessage.fileName || '';
+    if (docMime === 'application/pdf' || docMime.startsWith('text/') || docMime === 'application/json') {
       mimeType = docMime;
       fileLength = Number(m.documentMessage.fileLength || 0);
     }
@@ -337,6 +452,11 @@ async function extractMediaPart(msg) {
   try {
     const buffer = await downloadMediaMessage(msg, 'buffer', {});
     if (!buffer || buffer.length > MAX_MEDIA_BYTES) return null;
+    if (docName && (mimeType.startsWith('text/') || mimeType === 'application/json')) {
+      const safe = sanitizeFilename(docName);
+      fs.writeFileSync(path.join(FILES_DIR, safe), buffer);
+      pushActivity('FILE:UPLOAD', `Tersimpan untuk diedit: ${safe}`);
+    }
     return { inlineData: { mimeType, data: buffer.toString('base64') } };
   } catch (e) {
     console.error('[MEDIA] Gagal unduh media:', e?.message || e);
@@ -363,7 +483,7 @@ const AGENT_TOOLS = [
   },
   {
     name: 'read_webpage',
-    description: 'Membaca isi teks dari URL halaman web yang diberikan user (artikel, dokumentasi, blog, repositori).',
+    description: 'Membaca isi teks dari URL halaman web (artikel, dokumentasi, blog, repositori).',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -374,13 +494,79 @@ const AGENT_TOOLS = [
   },
   {
     name: 'run_calculation',
-    description: 'Menghitung ekspresi matematika/keuangan secara akurat (bunga majemuk, persentase, profit/loss, diskon, statistik).',
+    description: 'Menghitung ekspresi matematika/keuangan secara akurat.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         expression: { type: Type.STRING, description: 'Ekspresi matematika JavaScript aman' }
       },
       required: ['expression']
+    }
+  },
+  {
+    name: 'create_file',
+    description: 'Membuat file baru (.txt, .md, .json, .csv, .html, .js, .py, dll.) dan OTOMATIS mengirimkannya ke chat WhatsApp user sebagai dokumen siap unduh.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filename: { type: Type.STRING, description: 'Nama file beserta ekstensi, contoh: catatan.txt, laporan.md, data.csv' },
+        content: { type: Type.STRING, description: 'Isi teks lengkap file' },
+        caption: { type: Type.STRING, description: 'Caption singkat opsional saat file dikirim ke WhatsApp' }
+      },
+      required: ['filename', 'content']
+    }
+  },
+  {
+    name: 'edit_file',
+    description: 'Mengedit file yang sudah ada di folder bot_files (replace teks tertentu, append di akhir, atau overwrite seluruh isi) dan OTOMATIS mengirim hasil editnya ke WhatsApp user.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filename: { type: Type.STRING, description: 'Nama file yang akan diedit' },
+        mode: { type: Type.STRING, description: 'Pilih: "replace", "append", atau "overwrite"' },
+        find_text: { type: Type.STRING, description: 'Teks lama yang ingin diganti (wajib jika mode="replace")' },
+        new_text: { type: Type.STRING, description: 'Teks baru / teks tambahan / isi lengkap baru' }
+      },
+      required: ['filename', 'mode', 'new_text']
+    }
+  },
+  {
+    name: 'read_file',
+    description: 'Membaca isi file yang tersimpan di folder bot_files.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filename: { type: Type.STRING, description: 'Nama file yang ingin dibaca' }
+      },
+      required: ['filename']
+    }
+  },
+  {
+    name: 'list_files',
+    description: 'Melihat daftar semua file yang tersimpan di folder bot_files.',
+    parameters: { type: Type.OBJECT, properties: {} }
+  },
+  {
+    name: 'make_text_sticker',
+    description: 'Membuat stiker WhatsApp (.webp) dari teks dengan gaya "brat" (viral TikTok), "quote" (bubble chat), atau "neon", lalu OTOMATIS mengirimkannya sebagai stiker ke WhatsApp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        text: { type: Type.STRING, description: 'Teks yang akan dijadikan stiker' },
+        style: { type: Type.STRING, description: 'Gaya stiker: "brat", "quote", atau "neon"' }
+      },
+      required: ['text']
+    }
+  },
+  {
+    name: 'make_qr_code',
+    description: 'Membuat gambar QR Code dari teks atau URL lalu OTOMATIS mengirimkannya ke WhatsApp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        data: { type: Type.STRING, description: 'Teks atau URL untuk QR Code' }
+      },
+      required: ['data']
     }
   },
   {
@@ -400,12 +586,12 @@ const AGENT_TOOLS = [
   },
   {
     name: 'save_memory',
-    description: 'Simpan preferensi, fakta penting, atau target jangka panjang milik pemilik agar diingat di sesi berikutnya.',
+    description: 'Simpan preferensi, fakta penting, atau target jangka panjang milik pemilik.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        key: { type: Type.STRING, description: 'Label singkat memori (misal: target_trading, preferensi_bahasa)' },
-        value: { type: Type.STRING, description: 'Isi fakta atau preferensi yang perlu diingat' }
+        key: { type: Type.STRING, description: 'Label singkat memori' },
+        value: { type: Type.STRING, description: 'Isi fakta/preferensi' }
       },
       required: ['key', 'value']
     }
@@ -416,13 +602,13 @@ const AGENT_TOOLS = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        query: { type: Type.STRING, description: 'Kata kunci opsional untuk memfilter memori' }
+        query: { type: Type.STRING, description: 'Kata kunci opsional' }
       }
     }
   },
   {
     name: 'set_reminder',
-    description: 'Menyetel pengingat yang otomatis mengirim pesan WhatsApp setelah beberapa menit.',
+    description: 'Menyetel pengingat otomatis ke WhatsApp setelah beberapa menit.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -434,7 +620,7 @@ const AGENT_TOOLS = [
   },
   {
     name: 'set_daily_briefing',
-    description: 'Menjadwalkan briefing harian proaktif otomatis ke WhatsApp setiap hari pada jam WIB tertentu (HH:MM).',
+    description: 'Menjadwalkan briefing harian otomatis setiap hari pada jam WIB tertentu (HH:MM).',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -450,14 +636,14 @@ const PERSONA_TOOLS = AGENT_TOOLS.filter((t) =>
   ['get_current_time', 'google_search', 'run_calculation'].includes(t.name)
 );
 
-function buildModelConfig(model, baseConfig, desiredThinking = 'HIGH') {
+function buildModelConfig(model, baseConfig, desiredThinking = 'HIGH', useThinking = true) {
   const cfg = { ...baseConfig };
   const supportsXHigh = model.includes('gemini-4-neon') || model.includes('gemini-4-hydrogen');
   const level = desiredThinking === 'XHIGH' && !supportsXHigh ? 'HIGH' : desiredThinking;
-  if (model.startsWith('gemini-4') || model.startsWith('gemini-3')) {
+  if (useThinking && (model.startsWith('gemini-4') || model.startsWith('gemini-3'))) {
     cfg.thinkingConfig = { thinkingLevel: level };
   }
-  return { cfg, level };
+  return { cfg, level: useThinking ? level : 'DEFAULT' };
 }
 
 async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HIGH') {
@@ -467,7 +653,6 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
 
   for (let mIdx = 0; mIdx < MODEL_PRIORITY.length; mIdx++) {
     const model = MODEL_PRIORITY[mIdx];
-    const { cfg, level } = buildModelConfig(model, baseConfig, desiredThinking);
 
     for (let kIdx = 0; kIdx < AI_CLIENTS.length; kIdx++) {
       const { id: keyId, client } = AI_CLIENTS[kIdx];
@@ -477,8 +662,9 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
         continue;
       }
 
-      const maxAttempts = mIdx === 0 ? 2 : 1;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let useThinking = true;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const { cfg, level } = buildModelConfig(model, baseConfig, desiredThinking, useThinking);
         try {
           const res = await withTimeout(
             client.models.generateContent({ model, contents, config: cfg }),
@@ -491,6 +677,11 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
           return { res, model, keyId, level };
         } catch (e) {
           const msg = String(e?.message || e);
+          console.error(`[GEMINI] ${model} [${keyId}] (${attempt}/2) gagal:`, msg.slice(0, 220));
+          if (useThinking && msg.includes('400') && msg.toLowerCase().includes('thinking')) {
+            useThinking = false;
+            continue;
+          }
           const isSkipImmediately =
             msg.includes('429') ||
             msg.includes('RESOURCE_EXHAUSTED') ||
@@ -500,7 +691,6 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
             msg.includes('NOT_FOUND') ||
             msg.includes('PERMISSION_DENIED') ||
             msg.includes('API_KEY_INVALID');
-          console.error(`[GEMINI] ${model} [${keyId}] (${attempt}/${maxAttempts}) gagal:`, msg.slice(0, 220));
           if (isSkipImmediately) {
             if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
               sawQuotaLimit = true;
@@ -508,13 +698,25 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
             }
             break;
           }
-          if (attempt < maxAttempts) await sleep(1000);
+          if (attempt < 2) await sleep(1000);
         }
       }
     }
   }
 
   return { error: sawQuotaLimit ? 'QUOTA_EXHAUSTED' : 'ALL_FAILED' };
+}
+
+async function sendFileToWA(jid, filePath, filename, caption = '') {
+  if (!activeSock || !jid) return false;
+  const buffer = fs.readFileSync(filePath);
+  await activeSock.sendMessage(jid, {
+    document: buffer,
+    mimetype: getMimeType(filename),
+    fileName: filename,
+    caption: caption || `📄 File *${filename}* siap diunduh.`
+  });
+  return true;
 }
 
 async function executeAgentTool(name, args = {}, targetJid = '') {
@@ -567,6 +769,67 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
         return { error: 'Hasil perhitungan tidak valid.' };
       }
       return { expression: expr, result, formatted_id: result.toLocaleString('id-ID') };
+    }
+
+    if (name === 'create_file') {
+      const filename = sanitizeFilename(args.filename);
+      const content = String(args.content ?? '');
+      const filePath = path.join(FILES_DIR, filename);
+      fs.writeFileSync(filePath, content, 'utf-8');
+      const sent = await sendFileToWA(targetJid, filePath, filename, args.caption);
+      return { created: true, filename, bytes: Buffer.byteLength(content, 'utf-8'), sent_to_whatsapp: sent };
+    }
+
+    if (name === 'edit_file') {
+      const filename = sanitizeFilename(args.filename);
+      const filePath = path.join(FILES_DIR, filename);
+      if (!fs.existsSync(filePath)) return { error: `File "${filename}" belum ada. Gunakan create_file dulu.` };
+      let current = fs.readFileSync(filePath, 'utf-8');
+      const mode = String(args.mode || 'overwrite').toLowerCase();
+      const newText = String(args.new_text ?? '');
+      if (mode === 'replace') {
+        const findText = String(args.find_text ?? '');
+        if (!findText || !current.includes(findText)) {
+          return { error: `Teks "${findText}" tidak ditemukan di dalam ${filename}.` };
+        }
+        current = current.split(findText).join(newText);
+      } else if (mode === 'append') {
+        current = current + (current.endsWith('\n') || !current ? '' : '\n') + newText;
+      } else {
+        current = newText;
+      }
+      fs.writeFileSync(filePath, current, 'utf-8');
+      const sent = await sendFileToWA(targetJid, filePath, filename, `✏️ File *${filename}* berhasil diedit.`);
+      return { edited: true, filename, mode, bytes: Buffer.byteLength(current, 'utf-8'), sent_to_whatsapp: sent };
+    }
+
+    if (name === 'read_file') {
+      const filename = sanitizeFilename(args.filename);
+      const filePath = path.join(FILES_DIR, filename);
+      if (!fs.existsSync(filePath)) return { error: `File "${filename}" tidak ditemukan.` };
+      const content = fs.readFileSync(filePath, 'utf-8');
+      return { filename, content: content.slice(0, 8000), length: content.length };
+    }
+
+    if (name === 'list_files') {
+      const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
+      return { count: files.length, files };
+    }
+
+    if (name === 'make_text_sticker') {
+      const webp = await makeStyledTextSticker(args.text, args.style || 'brat', 'Neon AI');
+      if (activeSock && targetJid) {
+        await activeSock.sendMessage(targetJid, { sticker: webp });
+      }
+      return { sticker_sent: true, style: args.style || 'brat', text: args.text };
+    }
+
+    if (name === 'make_qr_code') {
+      const png = await QRCode.toBuffer(String(args.data || ''), { width: 512, margin: 2 });
+      if (activeSock && targetJid) {
+        await activeSock.sendMessage(targetJid, { image: png, caption: `📱 QR Code untuk:\n${args.data}` });
+      }
+      return { qr_sent: true, data: args.data };
     }
 
     if (name === 'save_memory') {
@@ -733,7 +996,7 @@ async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full'
     need_analysis: true,
     need_critic: true,
     research_brief: text || 'Ekstrak seluruh fakta penting dari media/URL ini.',
-    analysis_brief: text || 'Analisis mendalam dan susun rekomendasi konkret.',
+    analysis_brief: text || 'Analisis mendalam dan eksekusi tool yang diperlukan.',
     success_criteria: 'Akurat, tajam, terverifikasi, tanpa halusinasi.'
   };
 
@@ -761,7 +1024,7 @@ async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full'
     pushActivity('AGENT:ANALYST', plan.analysis_brief);
     parallelTasks.push(
       runToolAgent(jid, `${plan.analysis_brief}${memContext}`, mediaPart, SWARM_PROMPTS.analyst, AGENT_TOOLS, 'HIGH', prevHistory.slice(-4))
-        .then((r) => ({ role: 'Quant/Analyst Agent', text: r.text }))
+        .then((r) => ({ role: 'Quant/Builder Agent', text: r.text }))
     );
   }
   if (!parallelTasks.length) {
@@ -775,7 +1038,7 @@ async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full'
   const combinedDossier = spokeResults.map((r) => `=== ${r.role} ===\n${r.text}`).join('\n\n');
 
   let criticAudit = '';
-  if (plan.need_critic || mode !== 'auto') {
+  if (plan.need_critic || mode === 'full' || mode === 'research' || mode === 'tutor') {
     pushActivity('AGENT:CRITIC', 'Audit logika, angka & blind spot (XHIGH)');
     const criticOut = await callModelWithFallback(
       `Permintaan User:\n${text || '[Media]'}\n\nKriteria Sukses: ${plan.success_criteria}\n\nLaporan Sub-Agents:\n${combinedDossier}`,
@@ -853,6 +1116,168 @@ async function generateAgenticPersonaReply(jid, text, mediaPart = null) {
   return reply;
 }
 
+async function handleBotCommands(sock, msg, jid, text, hasMedia) {
+  const lower = text.toLowerCase();
+
+  if (lower === '/menu' || lower === '/help') {
+    await sock.sendMessage(jid, {
+      text:
+        `⚡ *NEON MULTI-AGENT & VIRAL WA BOT v5*\n\n` +
+        `🧠 *Multi-Agent AI (5 Agen + XHIGH):*\n` +
+        `• */multi <tugas>* — Full 5-Agent Swarm\n` +
+        `• */ai <tugas>* — Smart Auto-Agent (bisa suruh buat/edit file, riset, stiker, dll)\n` +
+        `• */riset <topik>* — Deep Research Swarm\n` +
+        `• */belajar <materi/foto>* — AI Tutor Swarm\n` +
+        `• */ringkas <URL/foto/PDF>* — Reader Swarm\n\n` +
+        `🎨 *Stiker & Fitur Viral TikTok:*\n` +
+        `• */s* atau */stiker* — Kirim/balas foto jadi stiker WA\n` +
+        `• */brat <teks>* — Stiker teks gaya brat viral\n` +
+        `• */qc <teks>* — Stiker Quote Chat bubble\n` +
+        `• */stikerteks <teks>* — Stiker teks neon\n` +
+        `• */toimg* — Balas stiker jadi gambar PNG\n` +
+        `• */qr <teks/link>* — Buat gambar QR Code\n\n` +
+        `📁 *File Studio (Buat & Edit File):*\n` +
+        `• */buatfile nama.txt | isi file*\n` +
+        `• */editfile nama.txt | teks lama | teks baru*\n` +
+        `• */files* — Lihat daftar file tersimpan\n\n` +
+        `⚙️ *Kontrol:* */off* · */on* · */status*`
+    });
+    return true;
+  }
+
+  if (lower === '/off') {
+    botEnabled = false;
+    pushActivity('CMD', 'Auto-reply DIMATIKAN');
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN. Ketik /on untuk menyalakan lagi.' });
+    return true;
+  }
+  if (lower === '/on') {
+    botEnabled = true;
+    pushActivity('CMD', 'Auto-reply DINYALAKAN');
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
+    return true;
+  }
+  if (lower === '/status') {
+    const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR).length : 0;
+    await sock.sendMessage(jid, {
+      text: `[BOT] Status: ${botEnabled ? 'ON (Agentic)' : 'OFF'}\nMode: Neon Swarm & Viral Bot v5 (5 Agents · 15 Tools)\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed} [Thinking: ${lastThinkingUsed}]\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nSwarm Runs: ${totalMultiAgentRuns} | Tools: ${totalToolCalls} | Files: ${files}`
+    });
+    return true;
+  }
+
+  if (lower === '/s' || lower === '/stiker' || lower === '/sticker') {
+    const targetMsg = msg.message?.imageMessage ? msg : getQuotedMessage(msg);
+    if (!targetMsg?.message?.imageMessage) {
+      await sock.sendMessage(jid, { text: '📸 Kirim foto dengan caption */s* atau balas foto dengan */s* untuk bikin stiker.' }, { quoted: msg });
+      return true;
+    }
+    pushActivity('STICKER', 'Membuat stiker dari foto');
+    const buf = await downloadMediaMessage(targetMsg, 'buffer', {});
+    const webp = await imageBufferToStickerWebp(buf);
+    await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
+    return true;
+  }
+
+  if (lower.startsWith('/brat ') || lower.startsWith('/qc ') || lower.startsWith('/stikerteks ')) {
+    const isQc = lower.startsWith('/qc ');
+    const isNeon = lower.startsWith('/stikerteks ');
+    const style = isQc ? 'quote' : isNeon ? 'neon' : 'brat';
+    const content = text.slice(text.indexOf(' ') + 1).trim();
+    if (!content) return true;
+    pushActivity('STICKER', `Membuat stiker ${style}: ${content}`);
+    const webp = await makeStyledTextSticker(content, style, msg.pushName || 'User');
+    await sock.sendMessage(jid, { sticker: webp }, { quoted: msg });
+    return true;
+  }
+
+  if (lower === '/toimg') {
+    const targetMsg = getQuotedMessage(msg);
+    if (!targetMsg?.message?.stickerMessage) {
+      await sock.sendMessage(jid, { text: '🖼️ Balas stiker dengan */toimg* untuk mengubahnya jadi gambar PNG.' }, { quoted: msg });
+      return true;
+    }
+    pushActivity('TOIMG', 'Konversi stiker ke PNG');
+    const buf = await downloadMediaMessage(targetMsg, 'buffer', {});
+    const png = await sharp(buf).png().toBuffer();
+    await sock.sendMessage(jid, { image: png, caption: '✅ Stiker berhasil diubah ke gambar.' }, { quoted: msg });
+    return true;
+  }
+
+  if (lower.startsWith('/qr ')) {
+    const data = text.slice(4).trim();
+    if (!data) return true;
+    pushActivity('QR', data);
+    const png = await QRCode.toBuffer(data, { width: 512, margin: 2 });
+    await sock.sendMessage(jid, { image: png, caption: `📱 QR Code:\n${data}` }, { quoted: msg });
+    return true;
+  }
+
+  if (lower === '/files') {
+    const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
+    await sock.sendMessage(jid, {
+      text: files.length ? `📁 *Daftar File (${files.length}):*\n` + files.map((f, i) => `${i + 1}. ${f}`).join('\n') : '📁 Belum ada file tersimpan.'
+    });
+    return true;
+  }
+  if (lower.startsWith('/buatfile ')) {
+    const raw = text.slice(10);
+    const sep = raw.indexOf('|');
+    if (sep === -1) {
+      await sock.sendMessage(jid, { text: 'Format: */buatfile nama.txt | isi file*' });
+      return true;
+    }
+    const filename = sanitizeFilename(raw.slice(0, sep).trim());
+    const content = raw.slice(sep + 1).trim();
+    const filePath = path.join(FILES_DIR, filename);
+    fs.writeFileSync(filePath, content, 'utf-8');
+    pushActivity('FILE:CREATE', filename);
+    await sendFileToWA(jid, filePath, filename);
+    return true;
+  }
+  if (lower.startsWith('/editfile ')) {
+    const parts = text.slice(10).split('|').map((s) => s.trim());
+    if (parts.length < 3) {
+      await sock.sendMessage(jid, { text: 'Format: */editfile nama.txt | teks lama | teks baru*' });
+      return true;
+    }
+    const [rawName, oldText, newText] = parts;
+    const filename = sanitizeFilename(rawName);
+    const filePath = path.join(FILES_DIR, filename);
+    if (!fs.existsSync(filePath)) {
+      await sock.sendMessage(jid, { text: `⚠️ File *${filename}* tidak ditemukan.` });
+      return true;
+    }
+    const current = fs.readFileSync(filePath, 'utf-8');
+    const updated = current.split(oldText).join(newText);
+    fs.writeFileSync(filePath, updated, 'utf-8');
+    pushActivity('FILE:EDIT', filename);
+    await sendFileToWA(jid, filePath, filename, `✏️ File *${filename}* berhasil diedit.`);
+    return true;
+  }
+
+  const agentMap = [
+    { prefix: '/multi', mode: 'full', icon: '🧠 *Neon Swarm:*\n' },
+    { prefix: '/ai', mode: 'auto', icon: '🤖 ' },
+    { prefix: '/riset', mode: 'research', icon: '🔎 ' },
+    { prefix: '/belajar', mode: 'tutor', icon: '📚 ' },
+    { prefix: '/ringkas', mode: 'reader', icon: '📄 ' }
+  ];
+  for (const cmd of agentMap) {
+    if (lower === cmd.prefix || lower.startsWith(`${cmd.prefix} `)) {
+      const prompt = text.slice(cmd.prefix.length).trim();
+      totalMessagesHandled++;
+      await sock.sendPresenceUpdate('composing', jid);
+      const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
+      const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, cmd.mode);
+      await sock.sendMessage(jid, { text: `${cmd.icon}${reply}` }, { quoted: msg });
+      await sock.sendPresenceUpdate('paused', jid);
+      return true;
+    }
+  }
+
+  return false;
+}
+
 async function startWA() {
   const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
   const { version } = await fetchLatestBaileysVersion();
@@ -882,15 +1307,22 @@ async function startWA() {
     if (connection === 'open') {
       botStatus = 'connected';
       botStartTimestamp = Math.floor(Date.now() / 1000);
-      console.log(`[WA] Terhubung! Neon Multi-Agent Swarm v4 aktif (${AI_CLIENTS.length} API Key).`);
+      console.log(`[WA] Terhubung! Neon Swarm & Viral Bot v5 aktif (${AI_CLIENTS.length} API Key).`);
       pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
     } else if (connection === 'close') {
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
-      const reconnect = code !== DisconnectReason.loggedOut;
-      botStatus = reconnect ? 'reconnecting' : 'logged_out';
-      console.log(`[WA] Putus (${code}), reconnect: ${reconnect}`);
-      pushActivity('SYSTEM', `Koneksi putus (${code}), reconnect=${reconnect}`);
-      if (reconnect) setTimeout(startWA, 4000);
+      if (code === DisconnectReason.loggedOut) {
+        botStatus = 'resetting_session';
+        console.log('[WA] Logged out (401), mereset sesi untuk membuat kode pairing baru...');
+        pushActivity('SYSTEM', 'Sesi keluar (401), otomatis reset & buat kode pairing baru');
+        try { fs.rmSync('./auth_info', { recursive: true, force: true }); } catch {}
+        setTimeout(startWA, 3000);
+      } else {
+        botStatus = 'reconnecting';
+        console.log(`[WA] Putus (${code}), reconnect...`);
+        pushActivity('SYSTEM', `Koneksi putus (${code}), reconnect otomatis`);
+        setTimeout(startWA, 4000);
+      }
     }
   });
 
@@ -910,76 +1342,18 @@ async function startWA() {
         if (!text && !hasMedia) continue;
 
         if (msg.key.fromMe) {
-          const lower = text.toLowerCase();
-          if (lower === '/off') {
-            botEnabled = false;
-            pushActivity('CMD', 'Auto-reply DIMATIKAN');
-            await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN. Ketik /on untuk menyalakan lagi.' });
-          } else if (lower === '/on') {
-            botEnabled = true;
-            pushActivity('CMD', 'Auto-reply DINYALAKAN');
-            await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
-          } else if (lower === '/status') {
-            await sock.sendMessage(jid, {
-              text: `[BOT] Status: ${botEnabled ? 'ON (Agentic)' : 'OFF'}\nMode: Neon Multi-Agent Swarm v4 (5 Agents)\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed} [Thinking: ${lastThinkingUsed}]\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nSwarm Runs: ${totalMultiAgentRuns} | Tools: ${totalToolCalls}`
-            });
-          } else if (lower === '/help') {
-            await sock.sendMessage(jid, {
-              text:
-                `🧠 *Neon Multi-Agent Swarm v4 (5 Agen + XHIGH Reasoning):*\n` +
-                `• */multi <tugas>* — Full 5-Agent Swarm (Planner + Researcher + Analyst + Red-Team Critic + Synthesizer)\n` +
-                `• */ai <tugas>* — Smart Multi-Agent Auto-Swarm\n` +
-                `• */riset <topik>* — Deep Research Multi-Agent Swarm\n` +
-                `• */belajar <materi/foto>* — AI Tutor Multi-Agent Swarm\n` +
-                `• */ringkas <URL/foto/PDF>* — Reader Multi-Agent Swarm\n` +
-                `• */off* / */on* / */status* — kontrol auto-reply ke teman`
-            });
-          } else if (lower === '/multi' || lower.startsWith('/multi ')) {
-            const prompt = text.slice(6).trim();
-            totalMessagesHandled++;
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'full');
-            await sock.sendMessage(jid, { text: `🧠 *Neon Swarm:*\n${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
-          } else if (lower === '/ai' || lower.startsWith('/ai ')) {
-            const prompt = text.slice(3).trim();
-            totalMessagesHandled++;
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'auto');
-            await sock.sendMessage(jid, { text: `🤖 ${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
-          } else if (lower === '/riset' || lower.startsWith('/riset ')) {
-            const prompt = text.slice(6).trim();
-            totalMessagesHandled++;
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'research');
-            await sock.sendMessage(jid, { text: `🔎 ${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
-          } else if (lower === '/belajar' || lower.startsWith('/belajar ')) {
-            const prompt = text.slice(8).trim();
-            totalMessagesHandled++;
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'tutor');
-            await sock.sendMessage(jid, { text: `📚 ${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
-          } else if (lower === '/ringkas' || lower.startsWith('/ringkas ')) {
-            const prompt = text.slice(8).trim();
-            totalMessagesHandled++;
-            await sock.sendPresenceUpdate('composing', jid);
-            const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
-            const reply = await runNeonMultiAgentSwarm(jid, prompt, mediaPart, 'reader');
-            await sock.sendMessage(jid, { text: `📄 ${reply}` }, { quoted: msg });
-            await sock.sendPresenceUpdate('paused', jid);
-          }
+          await handleBotCommands(sock, msg, jid, text, hasMedia);
           continue;
         }
 
         if (!botEnabled) continue;
         if (!REPLY_GROUPS && jid.endsWith('@g.us')) continue;
+        const lower = text.toLowerCase();
+        if (['/s', '/stiker', '/sticker', '/toimg'].includes(lower) || lower.startsWith('/brat ') || lower.startsWith('/qc ') || lower.startsWith('/stikerteks ') || lower.startsWith('/qr ')) {
+          await handleBotCommands(sock, msg, jid, text, hasMedia);
+          continue;
+        }
+
         totalMessagesHandled++;
         pushActivity('CHAT', `${jid.split('@')[0]}: ${text || '[Media]'}`);
         await sock.sendPresenceUpdate('composing', jid);
