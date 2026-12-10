@@ -1,15 +1,21 @@
 {
   "name": "wa-gemini-bot-pribadi",
-  "version": "1.0.0",
+  "version": "5.0.0",
   "type": "module",
   "main": "index.js",
-  "engines": { "node": ">=20.0.0" },
-  "scripts": { "start": "node index.js" },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
   "dependencies": {
     "@google/genai": "^1.0.0",
     "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^6.7.16",
     "express": "^4.21.2",
-    "pino": "^9.6.0"
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.33.5"
   }
 }
