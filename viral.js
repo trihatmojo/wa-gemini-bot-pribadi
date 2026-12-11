@@ -31,7 +31,7 @@ function wrapPx(text, fsPx, maxW, maxLines = 8) {
   return lines.length <= maxLines ? lines : null;
 }
 
-export function fitTextLayout(text, { maxWidth = 420, maxHeight = 420, maxFontSize = 82, minFontSize = 24, lineHeightRatio = 1.15, maxLines = 8 } = {}) {
+export function fitTextLayout(text, { maxWidth = 404, maxHeight = 420, maxFontSize = 82, minFontSize = 24, lineHeightRatio = 1.15, maxLines = 8 } = {}) {
   const clean = String(text || '...').trim();
   for (let fsPx = maxFontSize; fsPx >= minFontSize; fsPx -= 2) {
     const lines = wrapPx(clean, fsPx, maxWidth, maxLines);
@@ -46,9 +46,9 @@ export function fitTextLayout(text, { maxWidth = 420, maxHeight = 420, maxFontSi
   return { fontSize: minFontSize, lineHeight: Math.round(minFontSize * lineHeightRatio), lines: lines.length ? lines : ['...'] };
 }
 
-function bratSvg(lines, fsPx, lh, bg = '#ffffff', fg = '#09090b') {
+function bratSvg(lines, fsPx, lh, bg = '#ffffff', fg = '#000000') {
   const sy = Math.round((512 - lines.length * lh) / 2 + fsPx * 0.82);
-  const t = lines.map((l, i) => `<text x="256" y="${sy + i * lh}" text-anchor="middle" fill="${fg}" font-size="${fsPx}" font-weight="500" letter-spacing="-1" font-family="Arial, Helvetica, DejaVu Sans, sans-serif">${esc(l)}</text>`).join('');
+  const t = lines.map((l, i) => `<text x="256" y="${sy + i * lh}" text-anchor="middle" fill="${fg}" font-size="${fsPx}" font-weight="700" letter-spacing="-1" font-family="Arial, Helvetica, DejaVu Sans, sans-serif">${esc(l)}</text>`).join('');
   return svgWrap(`<rect width="512" height="512" rx="26" fill="${bg}"/>${t}`);
 }
 
@@ -71,7 +71,7 @@ export async function makeStyledTextStickerV53(text, style = 'brat', senderName 
     svg = bratSvg(lay.lines, lay.fontSize, lay.lineHeight, style === 'bratgreen' ? '#8ACE00' : '#ffffff');
   }
   let p = sharp(Buffer.from(svg)).resize(512, 512);
-  if (style === 'brat' || style === 'bratgreen') p = p.blur(0.55);
+  if (style === 'brat' || style === 'bratgreen') p = p.blur(0.35);
   return p.webp({ quality: 86 }).toBuffer();
 }
 
@@ -86,7 +86,7 @@ export async function makeAnimatedBratSticker(text, bg = '#ffffff') {
   const delays = [];
   for (let i = 0; i < steps.length; i++) {
     const lines = wrapPx(steps[i], fullLay.fontSize, 420, 8) || [steps[i]];
-    frames.push(await sharp(Buffer.from(bratSvg(lines, fullLay.fontSize, fullLay.lineHeight, bg))).resize(512, 512).blur(0.55).ensureAlpha().raw().toBuffer());
+    frames.push(await sharp(Buffer.from(bratSvg(lines, fullLay.fontSize, fullLay.lineHeight, bg))).resize(512, 512).blur(0.35).ensureAlpha().raw().toBuffer());
     delays.push(i === steps.length - 1 ? 1800 : 420);
   }
   return sharp(Buffer.concat(frames), { raw: { width: 512, height: 512 * frames.length, channels: 4, pages: frames.length, pageHeight: 512 } }).webp({ quality: 76, effort: 4, loop: 0, delay: delays }).toBuffer();
