@@ -694,7 +694,7 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
           if (isSkipImmediately) {
             if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
               sawQuotaLimit = true;
-              quotaCooldowns.set(slot, Date.now() + QUOTA_COOLDOWN_MS);
+              quotaCooldowns.set(slot, Date.now() + (model.includes('neon') ? 3600000 : 300000));
             }
             break;
           }
@@ -952,7 +952,7 @@ async function runToolAgent(jid, promptText, mediaPart, systemInstruction, tools
     ...(tools.length ? { tools: [{ functionDeclarations: tools }] } : {})
   };
 
-  for (let step = 0; step < 5; step++) {
+  for (let step = 0; step < 3; step++) {
     const out = await callModelWithFallback(contents, config, thinkingLevel);
     if (!out?.res) {
       if (out?.error === 'QUOTA_EXHAUSTED') {
@@ -1000,7 +1000,7 @@ async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full'
     success_criteria: 'Akurat, tajam, terverifikasi, tanpa halusinasi.'
   };
 
-  if (mode === 'auto' && text.length > 0) {
+  if (false && mode === 'auto') {
     const planOut = await callModelWithFallback(
       `Tugas user: "${text}"${memContext}`,
       { systemInstruction: SWARM_PROMPTS.planner, temperature: 0.1, maxOutputTokens: 2048 },
@@ -1038,7 +1038,7 @@ async function runNeonMultiAgentSwarm(jid, text, mediaPart = null, mode = 'full'
   const combinedDossier = spokeResults.map((r) => `=== ${r.role} ===\n${r.text}`).join('\n\n');
 
   let criticAudit = '';
-  if (plan.need_critic || mode === 'full' || mode === 'research' || mode === 'tutor') {
+  if (false && plan.need_critic) {
     pushActivity('AGENT:CRITIC', 'Audit logika, angka & blind spot (XHIGH)');
     const criticOut = await callModelWithFallback(
       `Permintaan User:\n${text || '[Media]'}\n\nKriteria Sukses: ${plan.success_criteria}\n\nLaporan Sub-Agents:\n${combinedDossier}`,
@@ -1332,7 +1332,7 @@ async function startWA() {
       try {
         if (!msg.message) continue;
         const jid = msg.key.remoteJid || '';
-        if (!jid || jid === 'status@broadcast') continue;
+        if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) continue;
         const ts = Number(msg.messageTimestamp || 0);
         if (ts && ts < botStartTimestamp - 15) continue;
         const text = getText(msg.message).trim();
