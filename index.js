@@ -15,6 +15,7 @@ import makeWASocket, {
   useMultiFileAuthState
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
+import { makeStyledTextStickerV53, makeAnimatedBratSticker, makeAnimatedAttpSticker, handleViralCommands, isViralFriendCommand } from './viral.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const RAW_API_KEYS = [process.env.GEMINI_API_KEYS || '', process.env.GEMINI_API_KEY || '']
@@ -817,7 +818,7 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
     }
 
     if (name === 'make_text_sticker') {
-      const webp = await makeStyledTextSticker(args.text, args.style || 'brat', 'Neon AI');
+      const st = String(args.style || 'brat').toLowerCase(); const webp = st === 'bratvid' ? await makeAnimatedBratSticker(args.text, '#ffffff') : st === 'bratvidgreen' ? await makeAnimatedBratSticker(args.text, '#8ACE00') : st === 'attp' ? await makeAnimatedAttpSticker(args.text) : await makeStyledTextStickerV53(args.text, st, 'Neon AI');
       if (activeSock && targetJid) {
         await activeSock.sendMessage(targetJid, { sticker: webp });
       }
@@ -1118,7 +1119,8 @@ async function generateAgenticPersonaReply(jid, text, mediaPart = null) {
 
 async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   const lower = text.toLowerCase();
-
+  if (await handleViralCommands(sock, msg, jid, text, { getQuotedMessage, downloadMediaMessage, pushActivity, callModelWithFallback })) return true;
+  
   if (lower === '/menu' || lower === '/help') {
     await sock.sendMessage(jid, {
       text:
@@ -1349,7 +1351,7 @@ async function startWA() {
         if (!botEnabled) continue;
         if (!REPLY_GROUPS && jid.endsWith('@g.us')) continue;
         const lower = text.toLowerCase();
-        if (['/s', '/stiker', '/sticker', '/toimg'].includes(lower) || lower.startsWith('/brat ') || lower.startsWith('/qc ') || lower.startsWith('/stikerteks ') || lower.startsWith('/qr ')) {
+        if (isViralFriendCommand(lower)) {
           await handleBotCommands(sock, msg, jid, text, hasMedia);
           continue;
         }
