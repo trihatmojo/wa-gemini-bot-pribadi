@@ -47,6 +47,7 @@ const MODEL_PRIORITY = [
 const GEMINI_MODEL = MODEL_PRIORITY[0];
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 45000);
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
+const PAIRING_MODE = (process.env.PAIRING_MODE || 'qr').toLowerCase();
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
 const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
@@ -121,6 +122,8 @@ const activityLog = [];
 const activeReminders = [];
 let dailyBriefing = null;
 let botStatus = 'starting';
+let latestQrDataUrl = null;
+let latestQrUpdatedAt = null;
 let botEnabled = true;
 let lastModelUsed = GEMINI_MODEL;
 let lastKeyUsed = AI_CLIENTS[0]?.id || 'NONE';
@@ -372,6 +375,15 @@ registerBridgeRoutes(app, {
 });
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
+app.get('/qr', (_req, res) => {
+  if (botStatus === 'connected') {
+    return res.status(200).type('html').send(`<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WA Terhubung</title><style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}.card{background:#111c33;padding:28px;border-radius:16px;border:1px solid #22c55e;max-width:360px}</style></head><body><div class="card"><h2 style="color:#22c55e;margin-top:0">WhatsApp Terhubung!</h2><p>Bot sudah aktif dan siap digunakan lewat Bridge API.</p></div></body></html>`);
+  }
+  const body = latestQrDataUrl
+    ? `<img src="${latestQrDataUrl}" alt="WhatsApp QR" style="width:300px;height:300px;background:#fff;padding:10px;border-radius:12px"/><p style="font-size:13px;color:#94a3b8">Diperbarui: ${latestQrUpdatedAt || '-'} WIB (auto-refresh 4 detik)</p>`
+    : `<p style="color:#f59e0b">Menyiapkan kode QR... (status: ${botStatus})</p>`;
+  res.status(200).type('html').send(`<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="${latestQrDataUrl ? 4 : 2}"><title>Scan QR WhatsApp Bot</title><style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}.card{background:#111c33;padding:24px;border-radius:16px;border:1px solid #1e293b;max-width:360px}</style></head><body><div class="card"><h2 style="margin-top:0">Scan QR WhatsApp</h2>${body}<p style="font-size:12px;color:#94a3b8;margin-bottom:0">Buka WA di HP utama &rarr; Perangkat tertaut &rarr; Tautkan perangkat</p></div></body></html>`);
+});
 app.get('/api/stats', (_req, res) => {
   const records = loadRecords();
   const memories = loadMemories();
@@ -1303,7 +1315,7 @@ async function startWA() {
   activeSock = sock;
   sock.ev.on('creds.update', saveCreds);
 
-  if (!sock.authState.creds.registered && PHONE_NUMBER) {
+  if (PAIRING_MODE === 'code' && !sock.authState.creds.registered && PHONE_NUMBER) {
     botStatus = 'waiting_pairing';
     setTimeout(async () => {
       try {
@@ -1317,13 +1329,23 @@ async function startWA() {
     }, 3000);
   }
 
-  sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      botStatus = 'waiting_qr';
+      try {
+        latestQrDataUrl = await QRCode.toDataURL(qr, { width: 360, margin: 2 });
+        latestQrUpdatedAt = new Date().toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' });
+        pushActivity('QR', 'Kode QR baru siap dipindai di /qr');
+      } catch (e) { console.error('[WA] Gagal render QR:', e?.message || e); }
+    }
     if (connection === 'open') {
+      latestQrDataUrl = null;
       botStatus = 'connected';
       botStartTimestamp = Math.floor(Date.now() / 1000);
       console.log(`[WA] Terhubung! Neon Swarm & Viral Bot v5 aktif (${AI_CLIENTS.length} API Key).`);
       pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
     } else if (connection === 'close') {
+      latestQrDataUrl = null;
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         botStatus = 'resetting_session';
