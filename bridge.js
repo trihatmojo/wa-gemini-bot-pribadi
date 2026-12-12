@@ -236,6 +236,30 @@ export function registerBridgeRoutes(app, deps) {
       res.status(500).json({ ok: false, error: e?.message || 'Gagal mengirim pesan WhatsApp.' });
     }
   });
+  router.post('/delete', async (req, res) => {
+    const sock = deps.getSock();
+    if (deps.getStatus() !== 'connected' || !sock) {
+      return res.status(503).json({ ok: false, error: 'WhatsApp bot belum terhubung (status: ' + deps.getStatus() + ').' });
+    }
+    const targetJid = normalizeTargetJid(req.body?.jid, req.body?.phone);
+    const messageId = String(req.body?.messageId || '').trim();
+    if (!targetJid || !messageId) {
+      return res.status(400).json({ ok: false, error: 'Parameter jid dan messageId wajib diisi.' });
+    }
+    const chat = bridgeChats.get(targetJid);
+    const found = chat?.messages?.find((m) => m.id === messageId);
+    const deleteKey = found?._rawKey || { remoteJid: targetJid, fromMe: true, id: messageId };
+    try {
+      await sock.sendMessage(targetJid, { delete: deleteKey });
+      if (chat) {
+        chat.messages = chat.messages.filter((m) => m.id !== messageId);
+      }
+      deps.pushActivity('BRIDGE', `Hapus pesan ${messageId.slice(0, 12)} di ${targetJid.split('@')[0]}`);
+      res.json({ ok: true, jid: targetJid, deletedId: messageId });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e?.message || 'Gagal menghapus pesan WhatsApp.' });
+    }
+  });
 
   router.get('/data', (_req, res) => {
     res.json({
