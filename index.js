@@ -16,7 +16,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import { makeStyledTextStickerV53, makeAnimatedBratSticker, makeAnimatedAttpSticker, handleViralCommands, isViralFriendCommand } from './viral.js';
-
+import { recordBridgeMessage, registerBridgeRoutes } from './bridge.js';
 const PORT = Number(process.env.PORT || 3000);
 const RAW_API_KEYS = [process.env.GEMINI_API_KEYS || '', process.env.GEMINI_API_KEY || '']
   .join(',')
@@ -358,6 +358,18 @@ setInterval(refresh, 8000);
 }
 
 const app = express();
+registerBridgeRoutes(app, {
+  getSock: () => activeSock,
+  getStatus: () => botStatus,
+  loadMemories,
+  saveMemories,
+  loadRecords,
+  saveRecords,
+  getDailyBriefing: () => dailyBriefing,
+  setDailyBriefing: (val) => { dailyBriefing = val; },
+  getActiveReminders: () => activeReminders,
+  pushActivity
+});
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
 app.get('/api/stats', (_req, res) => {
@@ -1342,6 +1354,7 @@ async function startWA() {
           msg.message.imageMessage || msg.message.audioMessage || msg.message.documentMessage
         );
         if (!text && !hasMedia) continue;
+        recordBridgeMessage(msg, jid, text, hasMedia);
 
         if (msg.key.fromMe) {
           await handleBotCommands(sock, msg, jid, text, hasMedia);
