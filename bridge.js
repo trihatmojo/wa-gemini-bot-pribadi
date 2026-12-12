@@ -3,6 +3,8 @@ import express from 'express';
 
 const MAX_CHATS = 60;
 const MAX_MSGS_PER_CHAT = 40;
+const MAX_RAW_MEDIA_PER_CHAT = 15;
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 const bridgeChats = new Map();
 
 function formatWibTime(tsSec) {
@@ -30,19 +32,60 @@ function normalizeTargetJid(jid, phone) {
   return `${normalized}@s.whatsapp.net`;
 }
 
+function unwrapMessageContent(message) {
+  if (!message) return null;
+  if (message.viewOnceMessage?.message) return message.viewOnceMessage.message;
+  if (message.viewOnceMessageV2?.message) return message.viewOnceMessageV2.message;
+  if (message.viewOnceMessageV2Extension?.message) return message.viewOnceMessageV2Extension.message;
+  if (message.ephemeralMessage?.message) return message.ephemeralMessage.message;
+  return message;
+}
+
+function extractMediaMeta(msg) {
+  const m = unwrapMessageContent(msg?.message);
+  if (!m) return { mediaType: null, mimeType: null, fileName: null };
+  if (m.imageMessage) {
+    return { mediaType: 'image', mimeType: m.imageMessage.mimetype || 'image/jpeg', fileName: null };
+  }
+  if (m.videoMessage) {
+    return { mediaType: 'video', mimeType: m.videoMessage.mimetype || 'video/mp4', fileName: null };
+  }
+  if (m.stickerMessage) {
+    return { mediaType: 'sticker', mimeType: m.stickerMessage.mimetype || 'image/webp', fileName: null };
+  }
+  if (m.audioMessage) {
+    return { mediaType: 'audio', mimeType: m.audioMessage.mimetype || 'audio/ogg', fileName: null };
+  }
+  if (m.documentMessage) {
+    return {
+      mediaType: 'document',
+      mimeType: m.documentMessage.mimetype || 'application/octet-stream',
+      fileName: m.documentMessage.fileName || 'document'
+    };
+  }
+  return { mediaType: null, mimeType: null, fileName: null };
+}
+
 export function recordBridgeMessage(msg, jid, text, hasMedia = false) {
   if (!jid) return;
   const ts = Number(msg?.messageTimestamp || Math.floor(Date.now() / 1000));
+  const mediaMeta = extractMediaMeta(msg);
+  const actualHasMedia = Boolean(hasMedia || mediaMeta.mediaType);
+
   const entry = {
     id: msg?.key?.id || `local_${Date.now()}`,
     fromMe: Boolean(msg?.key?.fromMe),
     sender: msg?.key?.participant || jid,
     pushName: msg?.pushName || (msg?.key?.fromMe ? 'Saya' : ''),
     text: String(text || '').slice(0, 2000),
-    hasMedia: Boolean(hasMedia),
+    hasMedia: actualHasMedia,
+    mediaType: mediaMeta.mediaType,
+    mimeType: mediaMeta.mimeType,
+    fileName: mediaMeta.fileName,
     timestamp: ts,
     timeWIB: formatWibTime(ts),
-    _rawKey: msg?.key || null
+    _rawKey: msg?.key || null,
+    _rawMsg: actualHasMedia && msg?.message ? msg : null
   };
 
   let chat = bridgeChats.get(jid);
@@ -51,7 +94,7 @@ export function recordBridgeMessage(msg, jid, text, hasMedia = false) {
       jid,
       isGroup: jid.endsWith('@g.us'),
       lastPushName: entry.pushName || jid.split('@')[0],
-      lastText: entry.text || (hasMedia ? '[Media]' : ''),
+      lastText: entry.text || (actualHasMedia ? `[${mediaMeta.mediaType || 'Media'}]` : ''),
       lastTimestamp: ts,
       lastTimeWIB: entry.timeWIB,
       messages: []
@@ -62,10 +105,20 @@ export function recordBridgeMessage(msg, jid, text, hasMedia = false) {
   chat.lastTimestamp = Math.max(chat.lastTimestamp, ts);
   chat.lastTimeWIB = entry.timeWIB;
   if (entry.pushName && !entry.fromMe) chat.lastPushName = entry.pushName;
-  chat.lastText = entry.text || (hasMedia ? '[Media]' : '');
+  chat.lastText = entry.text || (actualHasMedia ? `[${mediaMeta.mediaType || 'Media'}]` : '');
   chat.messages.push(entry);
   if (chat.messages.length > MAX_MSGS_PER_CHAT) {
     chat.messages.splice(0, chat.messages.length - MAX_MSGS_PER_CHAT);
+  }
+
+  let rawCount = 0;
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    if (chat.messages[i]._rawMsg) {
+      rawCount++;
+      if (rawCount > MAX_RAW_MEDIA_PER_CHAT) {
+        chat.messages[i]._rawMsg = null;
+      }
+    }
   }
 
   if (bridgeChats.size > MAX_CHATS) {
@@ -83,6 +136,10 @@ function serializeMsg(m) {
     pushName: m.pushName,
     text: m.text,
     hasMedia: m.hasMedia,
+    mediaType: m.mediaType || null,
+    mimeType: m.mimeType || null,
+    fileName: m.fileName || null,
+    mediaAvailable: Boolean(m._rawMsg),
     timestamp: m.timestamp,
     timeWIB: m.timeWIB
   };
@@ -115,7 +172,8 @@ export function registerBridgeRoutes(app, deps) {
     const status = deps.getStatus();
     res.json({
       ok: true,
-      bridgeVersion: '1.0',
+      bridgeVersion: '1.2',
+      mediaSupport: Boolean(deps.downloadMediaMessage),
       status,
       connected: status === 'connected' && Boolean(sock),
       user: sock?.user ? { id: sock.user.id, name: sock.user.name || '' } : null,
@@ -137,7 +195,8 @@ export function registerBridgeRoutes(app, deps) {
           jid: g.id,
           subject: g.subject || '',
           participantsCount: Array.isArray(g.participants) ? g.participants.length : 0,
-          announce: Boolean(g.announce)
+          announce: Boolean(g.announce),
+          silent: Boolean(deps.isSilentGroup?.(g.id, g.subject || ''))
         }))
         .sort((a, b) => a.subject.localeCompare(b.subject));
       res.json({ ok: true, count: groups.length, groups });
@@ -154,6 +213,7 @@ export function registerBridgeRoutes(app, deps) {
       .map((c) => ({
         jid: c.jid,
         isGroup: c.isGroup,
+        silent: c.isGroup ? Boolean(deps.isSilentGroup?.(c.jid)) : false,
         lastPushName: c.lastPushName,
         lastText: c.lastText,
         lastTimestamp: c.lastTimestamp,
@@ -179,7 +239,14 @@ export function registerBridgeRoutes(app, deps) {
         return res.json({ ok: true, jid: rawJid, count: 0, messages: [] });
       }
       const msgs = chat.messages.slice(-limit).map(serializeMsg);
-      return res.json({ ok: true, jid: chat.jid, isGroup: chat.isGroup, count: msgs.length, messages: msgs });
+      return res.json({
+        ok: true,
+        jid: chat.jid,
+        isGroup: chat.isGroup,
+        silent: chat.isGroup ? Boolean(deps.isSilentGroup?.(chat.jid)) : false,
+        count: msgs.length,
+        messages: msgs
+      });
     }
 
     const all = [];
@@ -193,6 +260,73 @@ export function registerBridgeRoutes(app, deps) {
     res.json({ ok: true, count: sliced.length, messages: sliced });
   });
 
+  router.get('/media/:messageId', async (req, res) => {
+    if (!deps.downloadMediaMessage) {
+      return res.status(501).json({ ok: false, error: 'downloadMediaMessage belum terhubung ke bridge.' });
+    }
+    const messageId = String(req.params.messageId || '').trim();
+    const jidFilter = String(req.query.jid || '').trim();
+    const format = String(req.query.format || 'raw').toLowerCase();
+
+    let found = null;
+    if (jidFilter && bridgeChats.has(jidFilter)) {
+      found = bridgeChats.get(jidFilter).messages.find((m) => m.id === messageId) || null;
+    }
+    if (!found) {
+      for (const chat of bridgeChats.values()) {
+        const m = chat.messages.find((x) => x.id === messageId);
+        if (m) {
+          found = m;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      return res.status(404).json({ ok: false, error: 'Pesan tidak ditemukan di cache bridge.' });
+    }
+    if (!found._rawMsg) {
+      return res.status(404).json({ ok: false, error: 'Media tidak tersedia atau sudah kedaluwarsa dari cache.' });
+    }
+
+    try {
+      const sock = deps.getSock();
+      const buffer = await deps.downloadMediaMessage(
+        found._rawMsg,
+        'buffer',
+        {},
+        sock ? { reuploadRequest: sock.updateMediaMessage } : undefined
+      );
+      if (!buffer || !buffer.length) {
+        return res.status(502).json({ ok: false, error: 'Buffer media kosong.' });
+      }
+      if (buffer.length > MAX_MEDIA_BYTES) {
+        return res.status(413).json({
+          ok: false,
+          error: `Ukuran media (${Math.round(buffer.length / 1024 / 1024)} MB) melebihi batas 12 MB.`
+        });
+      }
+      const mime = found.mimeType || 'application/octet-stream';
+      if (format === 'base64') {
+        return res.json({
+          ok: true,
+          id: found.id,
+          mediaType: found.mediaType,
+          mimeType: mime,
+          fileName: found.fileName || null,
+          sizeBytes: buffer.length,
+          base64: buffer.toString('base64')
+        });
+      }
+      res.setHeader('Content-Type', mime);
+      if (found.fileName) {
+        res.setHeader('Content-Disposition', `inline; filename="${found.fileName.replace(/"/g, '')}"`);
+      }
+      return res.status(200).send(buffer);
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: e?.message || 'Gagal mengunduh media WhatsApp.' });
+    }
+  });
+
   router.post('/send', async (req, res) => {
     const sock = deps.getSock();
     if (deps.getStatus() !== 'connected' || !sock) {
@@ -204,6 +338,12 @@ export function registerBridgeRoutes(app, deps) {
 
     if (!targetJid) {
       return res.status(400).json({ ok: false, error: 'Parameter jid atau phone wajib diisi.' });
+    }
+    if (targetJid.endsWith('@g.us') && deps.isSilentGroup?.(targetJid) && req.body?.allowSilent !== true) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Grup ini masuk mode Silent/Read-Only (tidak boleh dibalas oleh bot atau bridge).'
+      });
     }
     if (!text || text.length > 4000) {
       return res.status(400).json({ ok: false, error: 'Parameter text wajib diisi (maks 4000 karakter).' });
@@ -236,6 +376,7 @@ export function registerBridgeRoutes(app, deps) {
       res.status(500).json({ ok: false, error: e?.message || 'Gagal mengirim pesan WhatsApp.' });
     }
   });
+
   router.post('/delete', async (req, res) => {
     const sock = deps.getSock();
     if (deps.getStatus() !== 'connected' || !sock) {
