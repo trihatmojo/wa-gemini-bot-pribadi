@@ -1360,7 +1360,7 @@ async function startWA() {
       sock.groupFetchAllParticipating().then((map) => {
         for (const g of Object.values(map || {})) {
           if (g?.id && g?.subject) groupSubjectCache.set(g.id, g.subject);
-        }        }
+        }
       }).catch(() => {});
     } else if (connection === 'close') {
       latestQrDataUrl = null;
