@@ -49,6 +49,17 @@ const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 45000);
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const PAIRING_MODE = (process.env.PAIRING_MODE || 'qr').toLowerCase();
 const REPLY_GROUPS = (process.env.REPLY_GROUPS || 'false').toLowerCase() === 'true';
+const SILENT_GROUP_PATTERNS = [
+'puspita',
+...(process.env.SILENT_GROUPS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+];
+const groupSubjectCache = new Map();
+function isSilentGroup(jid, knownSubject = '') {
+  if (!jid || !String(jid).endsWith('@g.us')) return false;
+  const lowerJid = String(jid).toLowerCase();
+  const subject = String(knownSubject || groupSubjectCache.get(jid) || '').toLowerCase();
+  return SILENT_GROUP_PATTERNS.some((pat) => pat && (lowerJid === pat || subject.includes(pat)));
+}
 const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const DATA_FILE = path.resolve('./agent_data.json');
@@ -371,7 +382,9 @@ registerBridgeRoutes(app, {
   getDailyBriefing: () => dailyBriefing,
   setDailyBriefing: (val) => { dailyBriefing = val; },
   getActiveReminders: () => activeReminders,
-  pushActivity
+  pushActivity,
+  downloadMediaMessage,
+  isSilentGroup
 });
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
@@ -1344,6 +1357,11 @@ async function startWA() {
       botStartTimestamp = Math.floor(Date.now() / 1000);
       console.log(`[WA] Terhubung! Neon Swarm & Viral Bot v5 aktif (${AI_CLIENTS.length} API Key).`);
       pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
+      sock.groupFetchAllParticipating().then((map) => {
+        for (const g of Object.values(map || {})) {
+          if (g?.id && g?.subject) groupSubjectCache.set(g.id, g.subject);
+        }        }
+      }).catch(() => {});
     } else if (connection === 'close') {
       latestQrDataUrl = null;
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -1372,19 +1390,38 @@ async function startWA() {
         const ts = Number(msg.messageTimestamp || 0);
         if (ts && ts < botStartTimestamp - 15) continue;
         const text = getText(msg.message).trim();
+         const unwrappedMsg =
+          msg.message.viewOnceMessage?.message ||
+          msg.message.viewOnceMessageV2?.message ||
+          msg.message.ephemeralMessage?.message ||
+          msg.message;
         const hasMedia = Boolean(
-          msg.message.imageMessage || msg.message.audioMessage || msg.message.documentMessage
+          unwrappedMsg.imageMessage ||
+          unwrappedMsg.videoMessage ||
+          unwrappedMsg.stickerMessage ||
+          unwrappedMsg.audioMessage ||
+          unwrappedMsg.documentMessage
         );
         if (!text && !hasMedia) continue;
         recordBridgeMessage(msg, jid, text, hasMedia);
 
+        if (jid.endsWith('@g.us') && !groupSubjectCache.has(jid)) {
+          try {
+            const meta = await sock.groupMetadata(jid);
+            if (meta?.subject) groupSubjectCache.set(jid, meta.subject);
+          } catch {}
+        }
+
         if (msg.key.fromMe) {
+          if (jid.endsWith('@g.us') && isSilentGroup(jid)) continue;
           await handleBotCommands(sock, msg, jid, text, hasMedia);
           continue;
         }
 
         if (!botEnabled) continue;
+        if (jid.endsWith('@g.us') && isSilentGroup(jid)) continue;
         if (!REPLY_GROUPS && jid.endsWith('@g.us')) continue;
+   
         const lower = text.toLowerCase();
         if (isViralFriendCommand(lower)) {
           await handleBotCommands(sock, msg, jid, text, hasMedia);
