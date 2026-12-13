@@ -2,6 +2,7 @@ process.on('unhandledRejection', (err) => console.error('[WARN]', err?.message |
 process.on('uncaughtException', (err) => console.error('[WARN]', err?.message || err));
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import express from 'express';
 import pino from 'pino';
 import sharp from 'sharp';
@@ -388,6 +389,31 @@ registerBridgeRoutes(app, {
 });
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
+const fileDownloadTokens = new Map();
+function createFileDownloadLink(filename) {
+  const safeName = sanitizeFilename(filename);
+  const now = Date.now();
+  for (const [k, v] of fileDownloadTokens.entries()) {
+    if (v.expiresAt <= now) fileDownloadTokens.delete(k);
+  }
+  const token = crypto.randomBytes(12).toString('hex');
+  fileDownloadTokens.set(token, { filename: safeName, expiresAt: now + 60 * 60 * 1000 });
+  const baseUrl = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+  if (!baseUrl) return '';
+  return `${baseUrl}/dl/${token}/${encodeURIComponent(safeName)}`;
+}
+app.get('/dl/:token/:name', (req, res) => {
+  const entry = fileDownloadTokens.get(req.params.token);
+  if (!entry || Date.now() > entry.expiresAt) {
+    fileDownloadTokens.delete(req.params.token);
+    return res.status(404).type('text/plain').send('Link unduhan sudah kedaluwarsa atau tidak valid.');
+  }
+  const filePath = path.join(FILES_DIR, entry.filename);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).type('text/plain').send('File sudah tidak tersedia di server.');
+  }
+  return res.download(filePath, entry.filename);
+});
 app.get('/qr', (_req, res) => {
   if (botStatus === 'connected') {
     return res.status(200).type('html').send(`<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WA Terhubung</title><style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}.card{background:#111c33;padding:28px;border-radius:16px;border:1px solid #22c55e;max-width:360px}</style></head><body><div class="card"><h2 style="color:#22c55e;margin-top:0">WhatsApp Terhubung!</h2><p>Bot sudah aktif dan siap digunakan lewat Bridge API.</p></div></body></html>`);
@@ -748,12 +774,17 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
 async function sendFileToWA(jid, filePath, filename, caption = '') {
   if (!activeSock || !jid) return false;
   const buffer = fs.readFileSync(filePath);
-  await activeSock.sendMessage(jid, {
-    document: buffer,
-    mimetype: getMimeType(filename),
-    fileName: filename,
-    caption: caption || `📄 File *${filename}* siap diunduh.`
-  });
+const dlUrl = createFileDownloadLink(filename);
+const baseCaption = caption || `📄 File *${filename}* siap diunduh.`;
+const fullCaption = dlUrl
+  ? `${baseCaption}\n\n⬇️ *Simpan ke folder Download (berlaku 1 jam):*\n${dlUrl}`
+  : baseCaption;
+await activeSock.sendMessage(jid, {
+  document: buffer,
+  mimetype: getMimeType(filename),
+  fileName: filename,
+  caption: fullCaption
+});
   return true;
 }
 
