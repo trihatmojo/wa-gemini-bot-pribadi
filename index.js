@@ -17,7 +17,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import { makeStyledTextStickerV53, makeAnimatedBratSticker, makeAnimatedAttpSticker, handleViralCommands, isViralFriendCommand } from './viral.js';
-import { recordBridgeMessage, registerBridgeRoutes } from './bridge.js';
+import { recordBridgeMessage, registerBridgeRoutes, exportBridgeState, importBridgeState } from './bridge.js';
+import { restoreCloudState, saveCloudState, createCloudSyncScheduler, getCloudStorageStatus } from './storage.js';
 const PORT = Number(process.env.PORT || 3000);
 const RAW_API_KEYS = [process.env.GEMINI_API_KEYS || '', process.env.GEMINI_API_KEY || '']
   .join(',')
@@ -65,7 +66,18 @@ const SHEETS_WEBHOOK_URL = (process.env.SHEETS_WEBHOOK_URL || '').trim();
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const DATA_FILE = path.resolve('./agent_data.json');
 const MEMORY_FILE = path.resolve('./agent_memory.json');
+const AUTH_DIR = path.resolve('./auth_info');
 const FILES_DIR = path.resolve('./bot_files');
+const getCloudCtx = (includeAuth = true) => ({
+  authDir: AUTH_DIR,
+  dataFile: DATA_FILE,
+  memoryFile: MEMORY_FILE,
+  exportBridgeState,
+  importBridgeState,
+  groupSubjectCache,
+  includeAuth
+});
+const scheduleCloudSync = createCloudSyncScheduler(() => getCloudCtx(true));
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 
 if (!fs.existsSync(FILES_DIR)) fs.mkdirSync(FILES_DIR, { recursive: true });
@@ -385,7 +397,9 @@ registerBridgeRoutes(app, {
   getActiveReminders: () => activeReminders,
   pushActivity,
   downloadMediaMessage,
-  isSilentGroup
+  isSilentGroup,
+  getCloudStorageStatus,
+  forceCloudSync: () => saveCloudState(getCloudCtx(true))
 });
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
@@ -1357,7 +1371,10 @@ async function startWA() {
     markOnlineOnConnect: false, syncFullHistory: false
   });
   activeSock = sock;
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => {
+    await saveCreds();
+    scheduleCloudSync(false);
+  });
 
   if (PAIRING_MODE === 'code' && !sock.authState.creds.registered && PHONE_NUMBER) {
     botStatus = 'waiting_pairing';
@@ -1392,7 +1409,8 @@ async function startWA() {
         for (const g of Object.values(map || {})) {
           if (g?.id && g?.subject) groupSubjectCache.set(g.id, g.subject);
         }
-      }).catch(() => {});
+        scheduleCloudSync(true);
+      }).catch(() => { scheduleCloudSync(true); });
     } else if (connection === 'close') {
       latestQrDataUrl = null;
       const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -1401,6 +1419,7 @@ async function startWA() {
         console.log('[WA] Logged out (401), mereset sesi untuk membuat kode pairing baru...');
         pushActivity('SYSTEM', 'Sesi keluar (401), otomatis reset & buat kode pairing baru');
         try { fs.rmSync('./auth_info', { recursive: true, force: true }); } catch {}
+        saveCloudState(getCloudCtx(false)).catch(() => {});
         setTimeout(startWA, 3000);
       } else {
         botStatus = 'reconnecting';
@@ -1435,6 +1454,7 @@ async function startWA() {
         );
         if (!text && !hasMedia) continue;
         recordBridgeMessage(msg, jid, text, hasMedia);
+        scheduleCloudSync(false);
 
         if (jid.endsWith('@g.us') && !groupSubjectCache.has(jid)) {
           try {
@@ -1474,4 +1494,15 @@ async function startWA() {
   });
 }
 
-startWA().catch((e) => console.error('[FATAL]', e));
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, async () => {
+    console.log(`[CLOUD] Menerima ${sig}, menyimpan snapshot terakhir sebelum mati...`);
+    try { await saveCloudState(getCloudCtx(true)); } catch {}
+    process.exit(0);
+  });
+}
+
+(async () => {
+  await restoreCloudState(getCloudCtx(true));
+  await startWA();
+})().catch((e) => console.error('[FATAL]', e));
