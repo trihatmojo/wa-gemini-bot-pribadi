@@ -145,6 +145,55 @@ function serializeMsg(m) {
   };
 }
 
+export function exportBridgeState() {
+  return [...bridgeChats.values()].map((c) => ({
+    jid: c.jid,
+    isGroup: Boolean(c.isGroup),
+    lastPushName: c.lastPushName || '',
+    lastText: c.lastText || '',
+    lastTimestamp: Number(c.lastTimestamp || 0),
+    lastTimeWIB: c.lastTimeWIB || '',
+    messages: (c.messages || []).slice(-MAX_MSGS_PER_CHAT).map((m) => ({
+      id: m.id,
+      fromMe: Boolean(m.fromMe),
+      sender: m.sender,
+      pushName: m.pushName || '',
+      text: String(m.text || '').slice(0, 2000),
+      hasMedia: Boolean(m.hasMedia),
+      mediaType: m.mediaType || null,
+      mimeType: m.mimeType || null,
+      fileName: m.fileName || null,
+      timestamp: Number(m.timestamp || 0),
+      timeWIB: m.timeWIB || ''
+    }))
+  }));
+}
+
+export function importBridgeState(list) {
+  if (!Array.isArray(list)) return 0;
+  let loaded = 0;
+  for (const c of list.slice(-MAX_CHATS)) {
+    if (!c?.jid) continue;
+    bridgeChats.set(c.jid, {
+      jid: c.jid,
+      isGroup: Boolean(c.isGroup || String(c.jid).endsWith('@g.us')),
+      lastPushName: c.lastPushName || c.jid.split('@')[0],
+      lastText: c.lastText || '',
+      lastTimestamp: Number(c.lastTimestamp || 0),
+      lastTimeWIB: c.lastTimeWIB || formatWibTime(c.lastTimestamp),
+      messages: Array.isArray(c.messages)
+        ? c.messages.slice(-MAX_MSGS_PER_CHAT).map((m) => ({
+            ...m,
+            _rawKey: null,
+            _rawMsg: null
+          }))
+        : []
+    });
+    loaded++;
+  }
+  return loaded;
+}
+
 export function registerBridgeRoutes(app, deps) {
   const router = express.Router();
   router.use(express.json({ limit: '1mb' }));
@@ -172,8 +221,9 @@ export function registerBridgeRoutes(app, deps) {
     const status = deps.getStatus();
     res.json({
       ok: true,
-      bridgeVersion: '1.2',
+      bridgeVersion: '1.3',
       mediaSupport: Boolean(deps.downloadMediaMessage),
+      cloudStorage: deps.getCloudStorageStatus ? deps.getCloudStorageStatus() : { enabled: false },
       status,
       connected: status === 'connected' && Boolean(sock),
       user: sock?.user ? { id: sock.user.id, name: sock.user.name || '' } : null,
@@ -181,6 +231,14 @@ export function registerBridgeRoutes(app, deps) {
       memoriesCount: deps.loadMemories().length,
       recordsCount: deps.loadRecords().length
     });
+  });
+
+  router.post('/sync', async (_req, res) => {
+    if (typeof deps.forceCloudSync !== 'function') {
+      return res.status(501).json({ ok: false, error: 'Cloud sync tidak tersedia.' });
+    }
+    const ok = await deps.forceCloudSync();
+    res.json({ ok, cloudStorage: deps.getCloudStorageStatus ? deps.getCloudStorageStatus() : null });
   });
 
   router.get('/groups', async (_req, res) => {
