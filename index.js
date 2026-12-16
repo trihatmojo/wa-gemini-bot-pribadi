@@ -1467,11 +1467,22 @@ async function startWA() {
     }
   });
 
+  const processedMsgIds = new Set();
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' && type !== 'append') return;
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
+        if (type === 'append' && !msg.key.fromMe) continue;
+        const msgId = msg.key?.id;
+        if (msgId) {
+          if (processedMsgIds.has(msgId)) continue;
+          processedMsgIds.add(msgId);
+          if (processedMsgIds.size > 500) {
+            const first = processedMsgIds.values().next().value;
+            processedMsgIds.delete(first);
+          }
+        }
         const jid = msg.key.remoteJid || '';
         if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) continue;
         const ts = Number(msg.messageTimestamp || 0);
