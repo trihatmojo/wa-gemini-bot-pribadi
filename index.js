@@ -499,13 +499,31 @@ app.get('/api/stats', (_req, res) => {
 });
 app.listen(PORT, () => console.log(`[SERVER] Neon Swarm & Viral Bot v5 aktif di port ${PORT} (${AI_CLIENTS.length} API Key)`));
 
+function unwrapMessage(m) {
+  let cur = m;
+  for (let i = 0; i < 5 && cur; i++) {
+    const next =
+      cur.deviceSentMessage?.message ||
+      cur.ephemeralMessage?.message ||
+      cur.viewOnceMessage?.message ||
+      cur.viewOnceMessageV2?.message ||
+      cur.viewOnceMessageV2Extension?.message ||
+      cur.documentWithCaptionMessage?.message ||
+      cur.editedMessage?.message;
+    if (!next) break;
+    cur = next;
+  }
+  return cur || {};
+}
+
 function getText(m) {
+  const u = unwrapMessage(m);
   return (
-    m?.conversation ||
-    m?.extendedTextMessage?.text ||
-    m?.imageMessage?.caption ||
-    m?.videoMessage?.caption ||
-    m?.documentMessage?.caption ||
+    u?.conversation ||
+    u?.extendedTextMessage?.text ||
+    u?.imageMessage?.caption ||
+    u?.videoMessage?.caption ||
+    u?.documentMessage?.caption ||
     ''
   );
 }
@@ -1487,12 +1505,8 @@ async function startWA() {
         if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) continue;
         const ts = Number(msg.messageTimestamp || 0);
         if (ts && ts < botStartTimestamp - 15) continue;
-        const text = getText(msg.message).trim();
-         const unwrappedMsg =
-          msg.message.viewOnceMessage?.message ||
-          msg.message.viewOnceMessageV2?.message ||
-          msg.message.ephemeralMessage?.message ||
-          msg.message;
+        const unwrappedMsg = unwrapMessage(msg.message);
+        const text = getText(unwrappedMsg).trim();
         const hasMedia = Boolean(
           unwrappedMsg.imageMessage ||
           unwrappedMsg.videoMessage ||
