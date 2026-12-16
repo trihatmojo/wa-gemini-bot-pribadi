@@ -62,6 +62,7 @@ export async function restoreCloudState({ authDir, dataFile, memoryFile, importB
       for (const [name, b64] of Object.entries(snap.authFiles)) {
         const safe = path.basename(name);
         if (!safe || safe.includes('..')) continue;
+        if (safe.startsWith('session-') || safe.startsWith('sender-key-')) continue;
         fs.writeFileSync(path.join(authDir, safe), Buffer.from(String(b64), 'base64'));
         authCount++;
       }
@@ -87,7 +88,7 @@ export async function restoreCloudState({ authDir, dataFile, memoryFile, importB
     }
     lastCloudError = null;
     console.log(`[CLOUD] Restore sukses: ${authCount} file auth, ${chatCount} chat, ${groupCount} grup (savedAt: ${snap.savedAt || '-'}).`);
-    return { restored: true, authCount, chatCount, groupCount, savedAt: snap.savedAt || null };
+    return { restored: true, authCount, chatCount, groupCount,botEnabled: typeof snap.botEnabled === 'boolean' ? snap.botEnabled : null,  savedAt: snap.savedAt || null };
   } catch (e) {
     lastCloudError = String(e?.message || e);
     console.error('[CLOUD] Error restore:', lastCloudError);
@@ -95,7 +96,7 @@ export async function restoreCloudState({ authDir, dataFile, memoryFile, importB
   }
 }
 
-export async function saveCloudState({ authDir, dataFile, memoryFile, exportBridgeState, groupSubjectCache, includeAuth = true }) {
+export async function saveCloudState({ authDir, dataFile, memoryFile, exportBridgeState, groupSubjectCache, getBotEnabled, includeAuth = true }) {
   if (!isCloudStorageEnabled()) return false;
   if (syncInFlight) {
     dirty = true;
@@ -107,6 +108,7 @@ export async function saveCloudState({ authDir, dataFile, memoryFile, exportBrid
     const authFiles = {};
     if (includeAuth && fs.existsSync(authDir)) {
       for (const name of fs.readdirSync(authDir)) {
+        if (name.startsWith('session-') || name.startsWith('sender-key-')) continue;
         const full = path.join(authDir, name);
         try {
           if (fs.statSync(full).isFile()) {
@@ -123,6 +125,7 @@ export async function saveCloudState({ authDir, dataFile, memoryFile, exportBrid
     const payload = {
       version: 1,
       savedAt: new Date().toISOString(),
+      botEnabled: typeof getBotEnabled === 'function' ? Boolean(getBotEnabled()) : true,
       authFiles,
       dataJson,
       memoryJson,
