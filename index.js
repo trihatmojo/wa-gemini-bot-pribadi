@@ -191,6 +191,35 @@ function sanitizeFilename(name) {
   const base = path.basename(String(name || 'catatan.txt')).replace(/[^a-zA-Z0-9._-]/g, '_');
   return base.includes('.') ? base : `${base}.txt`;
 }
+function getChatFilesDir(jid) {
+  const safeJid = String(jid || 'global').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const dir = path.join(FILES_DIR, safeJid);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+function listChatFiles(jid) {
+  const dir = getChatFilesDir(jid);
+  return fs.readdirSync(dir).filter((f) => {
+    try { return fs.statSync(path.join(dir, f)).isFile(); } catch { return false; }
+  });
+}
+function listAllBotFiles() {
+  if (!fs.existsSync(FILES_DIR)) return [];
+  const out = [];
+  for (const entry of fs.readdirSync(FILES_DIR)) {
+    const full = path.join(FILES_DIR, entry);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile()) out.push(entry);
+      else if (st.isDirectory()) {
+        for (const f of fs.readdirSync(full)) {
+          try { if (fs.statSync(path.join(full, f)).isFile()) out.push(`${entry}/${f}`); } catch {}
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
 
 function getMimeType(filename) {
   const ext = path.extname(filename).toLowerCase();
@@ -404,14 +433,14 @@ registerBridgeRoutes(app, {
 app.get('/', (_req, res) => res.status(200).type('html').send(renderDashboardHtml()));
 app.get('/health', (_req, res) => res.status(200).send('OK'));
 const fileDownloadTokens = new Map();
-function createFileDownloadLink(filename) {
+function createFileDownloadLink(filename, filePath = '') {
   const safeName = sanitizeFilename(filename);
   const now = Date.now();
   for (const [k, v] of fileDownloadTokens.entries()) {
     if (v.expiresAt <= now) fileDownloadTokens.delete(k);
   }
   const token = crypto.randomBytes(12).toString('hex');
-  fileDownloadTokens.set(token, { filename: safeName, expiresAt: now + 60 * 60 * 1000 });
+  fileDownloadTokens.set(token, { filename: safeName, filePath: filePath || path.join(FILES_DIR, safeName), expiresAt: now + 60 * 60 * 1000 });
   const baseUrl = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
   if (!baseUrl) return '';
   return `${baseUrl}/dl/${token}/${encodeURIComponent(safeName)}`;
@@ -422,7 +451,7 @@ app.get('/dl/:token/:name', (req, res) => {
     fileDownloadTokens.delete(req.params.token);
     return res.status(404).type('text/plain').send('Link unduhan sudah kedaluwarsa atau tidak valid.');
   }
-  const filePath = path.join(FILES_DIR, entry.filename);
+  const filePath = entry.filePath || path.join(FILES_DIR, entry.filename);
   if (!fs.existsSync(filePath)) {
     return res.status(404).type('text/plain').send('File sudah tidak tersedia di server.');
   }
@@ -440,7 +469,7 @@ app.get('/qr', (_req, res) => {
 app.get('/api/stats', (_req, res) => {
   const records = loadRecords();
   const memories = loadMemories();
-  const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
+  const files = listAllBotFiles();
   const totalExpense = records
     .filter((r) => r.type === 'expense' && Number(r.amount))
     .reduce((sum, r) => sum + Number(r.amount), 0);
@@ -532,7 +561,7 @@ async function extractMediaPart(msg) {
     if (!buffer || buffer.length > MAX_MEDIA_BYTES) return null;
     if (docName && (mimeType.startsWith('text/') || mimeType === 'application/json')) {
       const safe = sanitizeFilename(docName);
-      fs.writeFileSync(path.join(FILES_DIR, safe), buffer);
+      fs.writeFileSync(path.join(getChatFilesDir(msg?.key?.remoteJid), safe), buffer);
       pushActivity('FILE:UPLOAD', `Tersimpan untuk diedit: ${safe}`);
     }
     return { inlineData: { mimeType, data: buffer.toString('base64') } };
@@ -788,7 +817,7 @@ async function callModelWithFallback(contents, baseConfig, desiredThinking = 'HI
 async function sendFileToWA(jid, filePath, filename, caption = '') {
   if (!activeSock || !jid) return false;
   const buffer = fs.readFileSync(filePath);
-const dlUrl = createFileDownloadLink(filename);
+const dlUrl = createFileDownloadLink(filename, filePath);
 const baseCaption = caption || `📄 File *${filename}* siap diunduh.`;
 const fullCaption = dlUrl
   ? `${baseCaption}\n\n⬇️ *Simpan ke folder Download (berlaku 1 jam):*\n${dlUrl}`
@@ -857,7 +886,7 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
     if (name === 'create_file') {
       const filename = sanitizeFilename(args.filename);
       const content = String(args.content ?? '');
-      const filePath = path.join(FILES_DIR, filename);
+      const filePath = path.join(getChatFilesDir(targetJid), filename);
       fs.writeFileSync(filePath, content, 'utf-8');
       const sent = await sendFileToWA(targetJid, filePath, filename, args.caption);
       return { created: true, filename, bytes: Buffer.byteLength(content, 'utf-8'), sent_to_whatsapp: sent };
@@ -865,7 +894,7 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
 
     if (name === 'edit_file') {
       const filename = sanitizeFilename(args.filename);
-      const filePath = path.join(FILES_DIR, filename);
+      const filePath = path.join(getChatFilesDir(targetJid), filename);
       if (!fs.existsSync(filePath)) return { error: `File "${filename}" belum ada. Gunakan create_file dulu.` };
       let current = fs.readFileSync(filePath, 'utf-8');
       const mode = String(args.mode || 'overwrite').toLowerCase();
@@ -888,14 +917,14 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
 
     if (name === 'read_file') {
       const filename = sanitizeFilename(args.filename);
-      const filePath = path.join(FILES_DIR, filename);
+      const filePath = path.join(getChatFilesDir(targetJid), filename);
       if (!fs.existsSync(filePath)) return { error: `File "${filename}" tidak ditemukan.` };
       const content = fs.readFileSync(filePath, 'utf-8');
       return { filename, content: content.slice(0, 8000), length: content.length };
     }
 
     if (name === 'list_files') {
-      const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
+      const files = listChatFiles(targetJid);
       return { count: files.length, files };
     }
 
@@ -1242,7 +1271,7 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
     return true;
   }
   if (lower === '/status') {
-    const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR).length : 0;
+    const files = listAllBotFiles().length;
     await sock.sendMessage(jid, {
       text: `[BOT] Status: ${botEnabled ? 'ON (Agentic)' : 'OFF'}\nMode: Neon Swarm & Viral Bot v5 (5 Agents · 15 Tools)\nAPI Keys: ${AI_CLIENTS.length} (terakhir: ${lastKeyUsed})\nModel Aktif: ${lastModelUsed} [Thinking: ${lastThinkingUsed}]\nUrutan: ${MODEL_PRIORITY.join(' -> ')}\nSwarm Runs: ${totalMultiAgentRuns} | Tools: ${totalToolCalls} | Files: ${files}`
     });
@@ -1297,7 +1326,7 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   }
 
   if (lower === '/files') {
-    const files = fs.existsSync(FILES_DIR) ? fs.readdirSync(FILES_DIR) : [];
+    const files = listChatFiles(jid);
     await sock.sendMessage(jid, {
       text: files.length ? `📁 *Daftar File (${files.length}):*\n` + files.map((f, i) => `${i + 1}. ${f}`).join('\n') : '📁 Belum ada file tersimpan.'
     });
@@ -1312,7 +1341,7 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
     }
     const filename = sanitizeFilename(raw.slice(0, sep).trim());
     const content = raw.slice(sep + 1).trim();
-    const filePath = path.join(FILES_DIR, filename);
+    const filePath = path.join(getChatFilesDir(jid), filename);
     fs.writeFileSync(filePath, content, 'utf-8');
     pushActivity('FILE:CREATE', filename);
     await sendFileToWA(jid, filePath, filename);
@@ -1326,7 +1355,7 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
     }
     const [rawName, oldText, newText] = parts;
     const filename = sanitizeFilename(rawName);
-    const filePath = path.join(FILES_DIR, filename);
+    const filePath = path.join(getChatFilesDir(jid), filename);
     if (!fs.existsSync(filePath)) {
       await sock.sendMessage(jid, { text: `⚠️ File *${filename}* tidak ditemukan.` });
       return true;
@@ -1349,6 +1378,14 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   for (const cmd of agentMap) {
     if (lower === cmd.prefix || lower.startsWith(`${cmd.prefix} `)) {
       const prompt = text.slice(cmd.prefix.length).trim();
+      if (!prompt && !hasMedia) {
+        await sock.sendMessage(
+          jid,
+          { text: `⚠️ Tulis pertanyaan atau tugas setelah *${cmd.prefix}* (atau kirim bareng foto/dokumen).\nContoh: *${cmd.prefix} jelaskan fotosintesis singkat*` },
+          { quoted: msg }
+        );
+        return true;
+      }
       totalMessagesHandled++;
       await sock.sendPresenceUpdate('composing', jid);
       const mediaPart = hasMedia ? await extractMediaPart(msg) : null;
