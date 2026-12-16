@@ -75,6 +75,7 @@ const getCloudCtx = (includeAuth = true) => ({
   exportBridgeState,
   importBridgeState,
   groupSubjectCache,
+  getBotEnabled: () => botEnabled,
   includeAuth
 });
 const scheduleCloudSync = createCloudSyncScheduler(() => getCloudCtx(true));
@@ -1279,13 +1280,15 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   if (lower === '/off') {
     botEnabled = false;
     pushActivity('CMD', 'Auto-reply DIMATIKAN');
-    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN. Ketik /on untuk menyalakan lagi.' });
+    scheduleCloudSync(true);
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN (tersimpan permanen). Ketik /on untuk menyalakan lagi.' });
     return true;
   }
   if (lower === '/on') {
     botEnabled = true;
     pushActivity('CMD', 'Auto-reply DINYALAKAN');
-    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN.' });
+    scheduleCloudSync(true);
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN (tersimpan permanen).' });
     return true;
   }
   if (lower === '/status') {
@@ -1418,6 +1421,11 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
 }
 
 async function startWA() {
+  if (activeSock) {
+    try { activeSock.ev.removeAllListeners(); } catch {}
+    try { activeSock.end?.(); } catch {}
+    activeSock = null;
+  }
   const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
   const { version } = await fetchLatestBaileysVersion();
   const sock = makeWASocket({
@@ -1565,6 +1573,10 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 }
 
 (async () => {
-  await restoreCloudState(getCloudCtx(true));
+  const restored = await restoreCloudState(getCloudCtx(true));
+  if (typeof restored?.botEnabled === 'boolean') {
+    botEnabled = restored.botEnabled;
+    console.log(`[CLOUD] Status auto-reply dipulihkan: ${botEnabled ? 'ON' : 'OFF'}`);
+  }
   await startWA();
 })().catch((e) => console.error('[FATAL]', e));
