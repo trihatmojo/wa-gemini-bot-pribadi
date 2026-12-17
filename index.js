@@ -17,7 +17,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import { makeStyledTextStickerV53, makeAnimatedBratSticker, makeAnimatedAttpSticker, handleViralCommands, isViralFriendCommand } from './viral.js';
-import { recordBridgeMessage, registerBridgeRoutes, exportBridgeState, importBridgeState } from './bridge.js';
+import { recordBridgeMessage, registerBridgeRoutes, exportBridgeState, importBridgeState, markBridgeChatMeta, queryBridgeHistory, getBridgeRawMessage } from './bridge.js';
 import { restoreCloudState, saveCloudState, createCloudSyncScheduler, getCloudStorageStatus } from './storage.js';
 const PORT = Number(process.env.PORT || 3000);
 const RAW_API_KEYS = [process.env.GEMINI_API_KEYS || '', process.env.GEMINI_API_KEY || '']
@@ -572,7 +572,7 @@ function withTimeout(promise, ms) {
 }
 
 async function extractMediaPart(msg) {
-  const m = msg.message || {};
+  const m = unwrapMessage(msg.message) || {};
   let mimeType = null;
   let fileLength = 0;
   let docName = '';
@@ -749,6 +749,31 @@ const AGENT_TOOLS = [
       properties: {
         query: { type: Type.STRING, description: 'Kata kunci opsional' }
       }
+    }
+  },
+  {
+    name: 'read_wa_history',
+    description: 'Membaca memori riwayat chat WhatsApp (termasuk pesan grup & chat pribadi yang masuk saat bot /off, serta chat yang diarsipkan). Gunakan archived_only=true untuk khusus melihat chat arsip.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Kata kunci pencarian opsional di isi pesan atau nama file' },
+        chat_name_or_jid: { type: Type.STRING, description: 'Nama kontak, nama grup, atau JID opsional' },
+        archived_only: { type: Type.BOOLEAN, description: 'Set true untuk hanya melihat chat yang diarsipkan' },
+        limit: { type: Type.NUMBER, description: 'Jumlah maksimal hasil (default 25)' }
+      }
+    }
+  },
+  {
+    name: 'inspect_wa_media',
+    description: 'Mengunduh dan menganalisis isi media (foto, dokumen PDF/teks, audio) dari riwayat chat atau chat yang diarsipkan menggunakan message_id dari read_wa_history.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        message_id: { type: Type.STRING, description: 'ID pesan media (field id dari read_wa_history)' },
+        question: { type: Type.STRING, description: 'Pertanyaan spesifik tentang isi media (opsional)' }
+      },
+      required: ['message_id']
     }
   },
   {
@@ -1001,6 +1026,78 @@ async function executeAgentTool(name, args = {}, targetJid = '') {
         ? mems.filter((m) => m.key.includes(q) || m.value.toLowerCase().includes(q))
         : mems;
       return { count: matched.length, memories: matched.slice(-20) };
+    }
+
+    if (name === 'read_wa_history') {
+      return queryBridgeHistory({
+        query: args.query || '',
+        jid: args.chat_name_or_jid || '',
+        archivedOnly: Boolean(args.archived_only),
+        limit: Number(args.limit || 25)
+      });
+    }
+
+    if (name === 'inspect_wa_media') {
+      const found = getBridgeRawMessage(args.message_id);
+      if (!found) return { error: 'Pesan media tidak ditemukan di riwayat.' };
+      if (!found.rawMsg) {
+        return {
+          error: 'Metadata media tercatat, tetapi buffer media asli tidak ada di RAM (sudah ter-restart atau di luar batas 20 media terbaru per chat).',
+          meta: { id: found.entry.id, mediaType: found.entry.mediaType, fileName: found.entry.fileName, text: found.entry.text, timeWIB: found.entry.timeWIB }
+        };
+      }
+      const mediaPart = await extractMediaPart(found.rawMsg);
+      if (!mediaPart) return { error: 'Media gagal diunduh atau format/ukurannya melebihi batas.' };
+      const q = String(args.question || 'Baca dan rangkum seluruh isi, teks, angka, dan detail penting dari media ini secara akurat.').trim();
+      const out = await callModelWithFallback(
+        [{ role: 'user', parts: [mediaPart, { text: q }] }],
+        { temperature: 0.2 },
+        'LOW'
+      );
+      return {
+        message_id: found.entry.id,
+        chat: found.chat.name || found.chat.lastPushName || found.chat.jid,
+        archived: Boolean(found.chat.archived),
+        mediaType: found.entry.mediaType,
+        fileName: found.entry.fileName,
+        analysis: out?.res?.text || '(Tidak ada hasil analisis)'
+      };
+    }
+
+    if (name === 'read_wa_history') {
+      return queryBridgeHistory({
+        query: args.query || '',
+        jid: args.chat_name_or_jid || '',
+        archivedOnly: Boolean(args.archived_only),
+        limit: Number(args.limit || 25)
+      });
+    }
+
+    if (name === 'inspect_wa_media') {
+      const found = getBridgeRawMessage(args.message_id);
+      if (!found) return { error: 'Pesan media tidak ditemukan di riwayat.' };
+      if (!found.rawMsg) {
+        return {
+          error: 'Metadata media tercatat, tetapi buffer media asli tidak ada di RAM (sudah ter-restart atau di luar batas 20 media terbaru per chat).',
+          meta: { id: found.entry.id, mediaType: found.entry.mediaType, fileName: found.entry.fileName, text: found.entry.text, timeWIB: found.entry.timeWIB }
+        };
+      }
+      const mediaPart = await extractMediaPart(found.rawMsg);
+      if (!mediaPart) return { error: 'Media gagal diunduh atau format/ukurannya melebihi batas.' };
+      const q = String(args.question || 'Baca dan rangkum seluruh isi, teks, angka, dan detail penting dari media ini secara akurat.').trim();
+      const out = await callModelWithFallback(
+        [{ role: 'user', parts: [mediaPart, { text: q }] }],
+        { temperature: 0.2 },
+        'LOW'
+      );
+      return {
+        message_id: found.entry.id,
+        chat: found.chat.name || found.chat.lastPushName || found.chat.jid,
+        archived: Boolean(found.chat.archived),
+        mediaType: found.entry.mediaType,
+        fileName: found.entry.fileName,
+        analysis: out?.res?.text || '(Tidak ada hasil analisis)'
+      };
     }
 
     if (name === 'manage_records') {
@@ -1450,7 +1547,7 @@ async function startWA() {
   const sock = makeWASocket({
     version, auth: state, logger: pino({ level: 'silent' }),
     printQRInTerminal: false, browser: Browsers.ubuntu('Chrome'),
-    markOnlineOnConnect: false, syncFullHistory: false
+    markOnlineOnConnect: false, syncFullHistory: true
   });
   activeSock = sock;
   sock.ev.on('creds.update', async () => {
@@ -1512,6 +1609,48 @@ async function startWA() {
     }
   });
 
+  sock.ev.on('chats.upsert', (chats = []) => {
+    for (const c of chats) {
+      if (!c?.id) continue;
+      const archived = typeof c.archive === 'boolean' ? c.archive : (typeof c.archived === 'boolean' ? c.archived : undefined);
+      markBridgeChatMeta(c.id, { archived, name: c.name || c.subject || '' });
+    }
+    scheduleCloudSync(false);
+  });
+
+  sock.ev.on('chats.update', (updates = []) => {
+    for (const u of updates) {
+      if (!u?.id) continue;
+      const archived = typeof u.archive === 'boolean' ? u.archive : (typeof u.archived === 'boolean' ? u.archived : undefined);
+      markBridgeChatMeta(u.id, { archived, name: u.name || u.subject || '' });
+    }
+    scheduleCloudSync(false);
+  });
+
+  sock.ev.on('messaging-history.set', ({ chats = [], messages = [] }) => {
+    for (const c of chats) {
+      if (!c?.id) continue;
+      const archived = typeof c.archive === 'boolean' ? c.archive : (typeof c.archived === 'boolean' ? c.archived : undefined);
+      markBridgeChatMeta(c.id, { archived, name: c.name || c.subject || '' });
+    }
+    for (const msg of messages.slice(-400)) {
+      try {
+        if (!msg?.message) continue;
+        const jid = msg.key?.remoteJid || '';
+        if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) continue;
+        const unwrapped = unwrapMessage(msg.message);
+        const text = getText(unwrapped).trim();
+        const hasMedia = Boolean(
+          unwrapped.imageMessage || unwrapped.videoMessage || unwrapped.stickerMessage ||
+          unwrapped.audioMessage || unwrapped.documentMessage
+        );
+        if (!text && !hasMedia) continue;
+        recordBridgeMessage(msg, jid, text, hasMedia);
+      } catch {}
+    }
+    scheduleCloudSync(false);
+  });
+
   const processedMsgIds = new Set();
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify' && type !== 'append') return;
@@ -1548,7 +1687,7 @@ async function startWA() {
         if (jid.endsWith('@g.us') && !groupSubjectCache.has(jid)) {
           try {
             const meta = await sock.groupMetadata(jid);
-            if (meta?.subject) groupSubjectCache.set(jid, meta.subject);
+            if (meta?.subject) { groupSubjectCache.set(jid, meta.subject); markBridgeChatMeta(jid, { name: meta.subject }); }
           } catch {}
         }
 
