@@ -458,9 +458,28 @@ app.get('/dl/:token/:name', (req, res) => {
   }
   return res.download(filePath, entry.filename);
 });
+app.post('/qr/reset', async (_req, res) => {
+  try {
+    botStatus = 'resetting_session';
+    latestQrDataUrl = null;
+    pushActivity('SYSTEM', 'Reset sesi manual via /qr/reset, membuat QR baru...');
+    if (activeSock) {
+      try { await activeSock.logout(); } catch {}
+      try { activeSock.ev.removeAllListeners(); } catch {}
+      try { activeSock.end?.(); } catch {}
+      activeSock = null;
+    }
+    try { fs.rmSync('./auth_info', { recursive: true, force: true }); } catch {}
+    await saveCloudState(getCloudCtx(false)).catch(() => {});
+    setTimeout(startWA, 2000);
+    return res.redirect('/qr');
+    } catch (e) {
+    return res.status(500).type('text/plain').send('Gagal reset sesi: ' + (e?.message || e));
+  }
+  });
 app.get('/qr', (_req, res) => {
   if (botStatus === 'connected') {
-    return res.status(200).type('html').send(`<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WA Terhubung</title><style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}.card{background:#111c33;padding:28px;border-radius:16px;border:1px solid #22c55e;max-width:360px}</style></head><body><div class="card"><h2 style="color:#22c55e;margin-top:0">WhatsApp Terhubung!</h2><p>Bot sudah aktif dan siap digunakan lewat Bridge API.</p></div></body></html>`);
+    return res.status(200).type('html').send(`<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WA Terhubung</title><style>body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}.card{background:#111c33;padding:28px;border-radius:16px;border:1px solid #22c55e;max-width:360px}.btn{margin-top:14px;padding:10px 18px;border:none;border-radius:10px;background:#ef4444;color:#fff;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h2 style="color:#22c55e;margin-top:0">WhatsApp Terhubung!</h2><p>Bot sudah aktif dan siap digunakan lewat Bridge API.</p><form method="POST" action="/qr/reset" onsubmit="return confirm('Putuskan sesi WA lama dan buat QR baru?')"><button type="submit" class="btn">Reset Sesi &amp; Buat QR Baru</button></form></div></body></html>`);
   }
   const body = latestQrDataUrl
     ? `<img src="${latestQrDataUrl}" alt="WhatsApp QR" style="width:300px;height:300px;background:#fff;padding:10px;border-radius:12px"/><p style="font-size:13px;color:#94a3b8">Diperbarui: ${latestQrUpdatedAt || '-'} WIB (auto-refresh 4 detik)</p>`
