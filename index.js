@@ -1396,15 +1396,15 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   if (lower === '/off') {
     botEnabled = false;
     pushActivity('CMD', 'Auto-reply DIMATIKAN');
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN (tersimpan permanen). Ketik /on untuk menyalakan lagi.' }, { quoted: msg });
     scheduleCloudSync(true);
-    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DIMATIKAN (tersimpan permanen). Ketik /on untuk menyalakan lagi.' });
     return true;
   }
   if (lower === '/on') {
     botEnabled = true;
     pushActivity('CMD', 'Auto-reply DINYALAKAN');
+    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN (tersimpan permanen).' }, { quoted: msg });
     scheduleCloudSync(true);
-    await sock.sendMessage(jid, { text: '[BOT] Auto-reply ke teman DINYALAKAN (tersimpan permanen).' });
     return true;
   }
   if (lower === '/status') {
