@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import express from 'express';
 
-const MAX_CHATS = 60;
-const MAX_MSGS_PER_CHAT = 40;
-const MAX_RAW_MEDIA_PER_CHAT = 15;
+const MAX_CHATS = 120;
+const MAX_MSGS_PER_CHAT = 60;
+const MAX_RAW_MEDIA_PER_CHAT = 20;
 const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 const bridgeChats = new Map();
 
@@ -93,6 +93,8 @@ export function recordBridgeMessage(msg, jid, text, hasMedia = false) {
     chat = {
       jid,
       isGroup: jid.endsWith('@g.us'),
+      archived: false,
+      name: '',
       lastPushName: entry.pushName || jid.split('@')[0],
       lastText: entry.text || (actualHasMedia ? `[${mediaMeta.mediaType || 'Media'}]` : ''),
       lastTimestamp: ts,
@@ -102,11 +104,22 @@ export function recordBridgeMessage(msg, jid, text, hasMedia = false) {
     bridgeChats.set(jid, chat);
   }
 
-  chat.lastTimestamp = Math.max(chat.lastTimestamp, ts);
-  chat.lastTimeWIB = entry.timeWIB;
+  const existingIdx = chat.messages.findIndex((m) => m.id === entry.id);
+  if (existingIdx >= 0) {
+    if (entry._rawMsg && !chat.messages[existingIdx]._rawMsg) {
+      chat.messages[existingIdx]._rawMsg = entry._rawMsg;
+    }
+    return;
+  }
+
+  if (ts >= chat.lastTimestamp) {
+    chat.lastTimestamp = ts;
+    chat.lastTimeWIB = entry.timeWIB;
+    chat.lastText = entry.text || (actualHasMedia ? `[${mediaMeta.mediaType || 'Media'}]` : '');
+  }
   if (entry.pushName && !entry.fromMe) chat.lastPushName = entry.pushName;
-  chat.lastText = entry.text || (actualHasMedia ? `[${mediaMeta.mediaType || 'Media'}]` : '');
   chat.messages.push(entry);
+  chat.messages.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
   if (chat.messages.length > MAX_MSGS_PER_CHAT) {
     chat.messages.splice(0, chat.messages.length - MAX_MSGS_PER_CHAT);
   }
@@ -145,10 +158,116 @@ function serializeMsg(m) {
   };
 }
 
+export function markBridgeChatMeta(jid, meta = {}) {
+  if (!jid) return;
+  let chat = bridgeChats.get(jid);
+  if (!chat) {
+    chat = {
+      jid,
+      isGroup: jid.endsWith('@g.us'),
+      archived: false,
+      name: '',
+      lastPushName: meta.name || jid.split('@')[0],
+      lastText: '',
+      lastTimestamp: 0,
+      lastTimeWIB: '',
+      messages: []
+    };
+    bridgeChats.set(jid, chat);
+  }
+  if (typeof meta.archived === 'boolean') chat.archived = meta.archived;
+  if (meta.name && String(meta.name).trim()) {
+    chat.name = String(meta.name).trim();
+    if (!chat.lastPushName || chat.lastPushName === jid.split('@')[0]) {
+      chat.lastPushName = chat.name;
+    }
+  }
+}
+
+export function queryBridgeHistory({ query = '', jid = '', archivedOnly = false, limit = 25 } = {}) {
+  const safeLimit = Math.min(Math.max(Number(limit || 25), 1), 60);
+  const q = String(query || '').trim().toLowerCase();
+  const target = String(jid || '').trim().toLowerCase();
+  let chats = [...bridgeChats.values()].sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
+  if (archivedOnly) chats = chats.filter((c) => Boolean(c.archived));
+
+  if (target) {
+    const matched = chats.filter(
+      (c) =>
+        c.jid.toLowerCase().includes(target) ||
+        String(c.name || '').toLowerCase().includes(target) ||
+        String(c.lastPushName || '').toLowerCase().includes(target)
+    );
+    return {
+      mode: 'chat_messages',
+      archivedOnly: Boolean(archivedOnly),
+      matchedChats: matched.slice(0, 5).map((c) => ({
+        jid: c.jid,
+        name: c.name || c.lastPushName,
+        isGroup: c.isGroup,
+        archived: Boolean(c.archived),
+        messages: c.messages
+          .filter((m) => !q || String(m.text || '').toLowerCase().includes(q) || String(m.fileName || '').toLowerCase().includes(q))
+          .slice(-safeLimit)
+          .map(serializeMsg)
+      }))
+    };
+  }
+
+  if (q) {
+    const hits = [];
+    for (const c of chats) {
+      const chatName = c.name || c.lastPushName || c.jid;
+      const nameHit = chatName.toLowerCase().includes(q);
+      for (const m of c.messages) {
+        const textHit =
+          String(m.text || '').toLowerCase().includes(q) ||
+          String(m.fileName || '').toLowerCase().includes(q) ||
+          String(m.pushName || '').toLowerCase().includes(q);
+        if (nameHit || textHit) {
+          hits.push({ jid: c.jid, chatName, isGroup: c.isGroup, archived: Boolean(c.archived), ...serializeMsg(m) });
+        }
+      }
+    }
+    hits.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    return { mode: 'search', query, archivedOnly: Boolean(archivedOnly), count: hits.length, messages: hits.slice(0, safeLimit) };
+  }
+
+  return {
+    mode: 'chat_list',
+    archivedOnly: Boolean(archivedOnly),
+    totalChats: chats.length,
+    archivedCount: [...bridgeChats.values()].filter((c) => c.archived).length,
+    chats: chats.slice(0, safeLimit).map((c) => ({
+      jid: c.jid,
+      name: c.name || c.lastPushName,
+      isGroup: c.isGroup,
+      archived: Boolean(c.archived),
+      lastText: c.lastText,
+      lastTimeWIB: c.lastTimeWIB,
+      messageCount: c.messages.length,
+      mediaCount: c.messages.filter((m) => m.hasMedia).length,
+      recentMessages: c.messages.slice(-5).map(serializeMsg)
+    }))
+  };
+}
+
+export function getBridgeRawMessage(messageId) {
+  const id = String(messageId || '').trim();
+  if (!id) return null;
+  for (const chat of bridgeChats.values()) {
+    const found = chat.messages.find((m) => m.id === id);
+    if (found) return { chat, entry: found, rawMsg: found._rawMsg || null };
+  }
+  return null;
+}
+
 export function exportBridgeState() {
   return [...bridgeChats.values()].map((c) => ({
     jid: c.jid,
     isGroup: Boolean(c.isGroup),
+    archived: Boolean(c.archived),
+    name: c.name || '',
     lastPushName: c.lastPushName || '',
     lastText: c.lastText || '',
     lastTimestamp: Number(c.lastTimestamp || 0),
@@ -177,6 +296,8 @@ export function importBridgeState(list) {
     bridgeChats.set(c.jid, {
       jid: c.jid,
       isGroup: Boolean(c.isGroup || String(c.jid).endsWith('@g.us')),
+      archived: Boolean(c.archived),
+      name: c.name || '',
       lastPushName: c.lastPushName || c.jid.split('@')[0],
       lastText: c.lastText || '',
       lastTimestamp: Number(c.lastTimestamp || 0),
@@ -265,12 +386,16 @@ export function registerBridgeRoutes(app, deps) {
 
   router.get('/chats', (req, res) => {
     const limit = Math.min(Math.max(Number(req.query.limit || 30), 1), MAX_CHATS);
-    const chats = [...bridgeChats.values()]
-      .sort((a, b) => b.lastTimestamp - a.lastTimestamp)
+    const archivedOnly = req.query.archivedOnly === 'true' || req.query.archivedOnly === '1';
+    let list = [...bridgeChats.values()].sort((a, b) => b.lastTimestamp - a.lastTimestamp);
+    if (archivedOnly) list = list.filter((c) => Boolean(c.archived));
+    const chats = list
       .slice(0, limit)
       .map((c) => ({
         jid: c.jid,
+        name: c.name || c.lastPushName,
         isGroup: c.isGroup,
+        archived: Boolean(c.archived),
         silent: c.isGroup ? Boolean(deps.isSilentGroup?.(c.jid)) : false,
         lastPushName: c.lastPushName,
         lastText: c.lastText,
