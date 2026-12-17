@@ -62,7 +62,6 @@ export async function restoreCloudState({ authDir, dataFile, memoryFile, importB
       for (const [name, b64] of Object.entries(snap.authFiles)) {
         const safe = path.basename(name);
         if (!safe || safe.includes('..')) continue;
-        if (safe.startsWith('session-') || safe.startsWith('sender-key-')) continue;
         fs.writeFileSync(path.join(authDir, safe), Buffer.from(String(b64), 'base64'));
         authCount++;
       }
@@ -108,7 +107,6 @@ export async function saveCloudState({ authDir, dataFile, memoryFile, exportBrid
     const authFiles = {};
     if (includeAuth && fs.existsSync(authDir)) {
       for (const name of fs.readdirSync(authDir)) {
-        if (name.startsWith('session-') || name.startsWith('sender-key-')) continue;
         const full = path.join(authDir, name);
         try {
           if (fs.statSync(full).isFile()) {
@@ -161,7 +159,7 @@ export async function saveCloudState({ authDir, dataFile, memoryFile, exportBrid
   }
 }
 
-export function createCloudSyncScheduler(getContext, minIntervalMs = 60_000, debounceMs = 15_000) {
+export function createCloudSyncScheduler(getContex, minIntervalMs = 10_000, debounceMs = 3_000) {
   return function scheduleSync(immediate = false) {
     if (!isCloudStorageEnabled()) return;
     if (immediate) {
