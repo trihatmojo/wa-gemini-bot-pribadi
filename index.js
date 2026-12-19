@@ -1536,6 +1536,15 @@ async function handleBotCommands(sock, msg, jid, text, hasMedia) {
   return false;
 }
 
+let reconnectTimer = null;
+function scheduleReconnect(delayMs = 4000) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWA().catch((e) => console.error('[WA] Reconnect error:', e?.message || e));
+  }, delayMs);
+}
+
 async function startWA() {
   if (activeSock) {
     try { activeSock.ev.removeAllListeners(); } catch {}
@@ -1547,7 +1556,8 @@ async function startWA() {
   const sock = makeWASocket({
     version, auth: state, logger: pino({ level: 'silent' }),
     printQRInTerminal: false, browser: Browsers.ubuntu('Chrome'),
-    markOnlineOnConnect: false, syncFullHistory: true
+    markOnlineOnConnect: false, syncFullHistory: false,
+    keepAliveIntervalMs: 25000, connectTimeoutMs: 60000
   });
   activeSock = sock;
   sock.ev.on('creds.update', async () => {
@@ -1581,7 +1591,6 @@ async function startWA() {
     if (connection === 'open') {
       latestQrDataUrl = null;
       botStatus = 'connected';
-      botStartTimestamp = Math.floor(Date.now() / 1000);
       console.log(`[WA] Terhubung! Neon Swarm & Viral Bot v5 aktif (${AI_CLIENTS.length} API Key).`);
       pushActivity('SYSTEM', `WhatsApp terhubung (${AI_CLIENTS.length} API Key aktif)`);
       sock.groupFetchAllParticipating().then((map) => {
@@ -1599,12 +1608,12 @@ async function startWA() {
         pushActivity('SYSTEM', 'Sesi keluar (401), otomatis reset & buat kode pairing baru');
         try { fs.rmSync('./auth_info', { recursive: true, force: true }); } catch {}
         saveCloudState(getCloudCtx(false)).catch(() => {});
-        setTimeout(startWA, 3000);
+        scheduleReconnect(3000);
       } else {
         botStatus = 'reconnecting';
         console.log(`[WA] Putus (${code}), reconnect...`);
         pushActivity('SYSTEM', `Koneksi putus (${code}), reconnect otomatis`);
-        setTimeout(startWA, 4000);
+        scheduleReconnect(4000);
       }
     }
   });
@@ -1670,7 +1679,8 @@ async function startWA() {
         const jid = msg.key.remoteJid || '';
         if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) continue;
         const ts = Number(msg.messageTimestamp || 0);
-        if (ts && ts < botStartTimestamp - 15) continue;
+        const cutoff = msg.key.fromMe ? botStartTimestamp - 120 : botStartTimestamp - 15;
+        if (ts && ts < cutoff) continue;
         const unwrappedMsg = unwrapMessage(msg.message);
         const text = getText(unwrappedMsg).trim();
         const hasMedia = Boolean(
