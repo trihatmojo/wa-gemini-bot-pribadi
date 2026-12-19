@@ -159,7 +159,7 @@ export async function saveCloudState({ authDir, dataFile, memoryFile, exportBrid
   }
 }
 
-export function createCloudSyncScheduler(getContex, minIntervalMs = 10_000, debounceMs = 3_000) {
+export function createCloudSyncScheduler(getContext, minIntervalMs = 10_000, debounceMs = 3_000) {
   return function scheduleSync(immediate = false) {
     if (!isCloudStorageEnabled()) return;
     if (immediate) {
